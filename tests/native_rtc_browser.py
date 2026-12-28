@@ -167,7 +167,35 @@ window.__rtcPickerFixture=async()=>{
 FAULT_INSTRUMENT = """
 const nativeHandleServer = handleServer;
 let heldAck = null, fault = null, pinned = null, releaseRead = null;
-let verifiedReceipt = null;
+let verifiedReceipt = null, actualCancelAck = null, retiredChannelCallback = null;
+const originalSendPeer = sendPeer;
+sendPeer=(peer,control)=>{
+  const sent=originalSendPeer(peer,control);
+  if(sent && control.kind==='file-canceled') actualCancelAck=JSON.stringify(control);
+  return sent;
+};
+window.__rtcActualCancelAck=()=>actualCancelAck;
+window.__rtcSending=()=>[...state.peers.values()].flatMap(peer=>[...peer.sending.values()]
+  .map(token=>({cancelled:token.cancelled,native:token.channel instanceof RTCDataChannel})));
+window.__rtcCaptureChannelCallback=()=>{
+  const peer=[...state.peers.values()][0];
+  if(!peer?.ready || !peer.verified || !peer.remoteReady || !(peer.channel instanceof RTCDataChannel))
+    throw Error('no verified native channel for callback observation');
+  retiredChannelCallback={channel:peer.channel,callback:peer.channel.onmessage};
+  if(typeof retiredChannelCallback.callback!=='function') throw Error('missing channel callback');
+};
+window.__rtcReplayRetiredCallback=wire=>{
+  if(!retiredChannelCallback || [...state.peers.values()].some(p=>p.channel===retiredChannelCallback.channel))
+    throw Error('old callback channel is still current');
+  retiredChannelCallback.callback({data:wire});
+};
+window.__rtcSendLateAck=wire=>{
+  const peer=[...state.peers.values()][0];
+  if(!peer?.ready || !peer.verified || !peer.remoteReady || !(peer.channel instanceof RTCDataChannel))
+    throw Error('no verified native channel for duplicate ACK');
+  return sendPeer(peer,JSON.parse(wire));
+};
+window.__rtcCancelAckCount=()=>diagnosticsSnapshot().peers[0].transfer.cancelAcksReceived;
 function receiveEvidence() {
   const job = state.active, peer = job && state.peers.get(job.peerId);
   const health = diagnosticsSnapshot().signalKeepalive;
@@ -270,6 +298,7 @@ window.__rtcObserveBatch=names=>{
     if(index>=0) requests.push([index+1,request.offset ?? 0]);
     return original(peer,request);
   };
+  window.__rtcBatchRequests=()=>requests.slice();
   window.__rtcEndBatch=()=>{
     startSendingFile=original;
     return requests;
@@ -810,6 +839,180 @@ def interrupted_batch_attempt(a, b):
     return "passed"
 
 
+def cancellation_retry_attempt(a, b):
+    # A real same-host normal-entry queue: cancel with a real source read held,
+    # leave unrelated files queued, reconnect, then explicitly retry from zero.
+    prefix = 256 * 1024
+    fixtures = [("cancel-prior.bin", b"prior verified"),
+                ("cancel-target.bin", b"C" * (3 * prefix + 1)),
+                ("cancel-next.bin", b"N" * 32769),
+                ("cancel-empty.bin", b"")]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    a.locator("#send-files").set_input_files([
+        {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+        for name, data in fixtures])
+    def row(name):
+        return b.locator("#incoming-requests .file-row").filter(has_text=name)
+    row(names[0]).get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    verify_ordinary_download(b, row(names[0]), *fixtures[0])
+    b.evaluate("name => window.__rtcRememberReceipt(name)", names[0])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    b.locator("#incoming-requests").get_by_role("button", name="接收全部 (3)", exact=True).click(timeout=8000)
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
+    b.wait_for_function("""offset => {
+        const e=window.__rtcReceiveEvidence();
+        return e.receiving && e.received===offset && e.native && e.verified;
+    }""", arg=prefix, timeout=8000)
+    try:
+        row(names[1]).get_by_role("button", name="取消", exact=True).click()
+        a.wait_for_function("() => window.__rtcSending().some(s=>s.native && s.cancelled)", timeout=8000)
+        blocked = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+        assert blocked["verified"] == 1 and blocked["remaining"] == 2 and blocked["active"], blocked
+        assert row(names[1]).get_by_text("正在取消", exact=False).is_visible()
+        assert a.evaluate("window.__rtcBatchRequests()") == [[1,0],[2,0]]
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    for name, data in fixtures[2:]:
+        verify_ordinary_download(b, row(name), name, data)
+    row(names[1]).get_by_role("button", name="重试", exact=True).wait_for(timeout=8000)
+    outcomes = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
+    assert [r["phase"] for r in outcomes] == ["verified","cancelled","verified","verified"], outcomes
+    assert not outcomes[1]["saveReady"] and b.evaluate("window.__rtcReceiptRetained()")
+    actual_ack = a.evaluate("window.__rtcActualCancelAck()")
+    assert actual_ack and json.loads(actual_ack)["kind"] == "file-canceled"
+    b.evaluate("window.__rtcCaptureChannelCallback()")
+    count = b.evaluate("window.__rtcReceiveEvidence().disconnects")
+    b.evaluate("window.__rtcCloseSignal()")
+    b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                        arg=count, timeout=8000)
+    for page in (a,b):
+        page.wait_for_function("""() => {
+            const e=window.__rtcEvidence(),p=e.peers[0];
+            return e.signal && p && p.native && p.verified && p.ready && p.remoteReady;
+        }""", timeout=45000)
+    retry = row(names[1]).get_by_role("button", name="重试", exact=True)
+    retry.wait_for(timeout=8000)
+    assert retry.is_enabled(), "manual Retry unavailable after the matching catalog returned"
+    assert a.evaluate("window.__rtcBatchRequests()") == [[1,0],[2,0],[3,0],[4,0]]
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    retry.click()
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
+    b.wait_for_function("""offset => {
+        const e=window.__rtcReceiveEvidence();
+        return e.receiving && e.received===offset && e.native && e.verified;
+    }""", arg=prefix, timeout=8000)
+    try:
+        pinned = b.evaluate("window.__rtcPinReceive()")
+        before = b.evaluate("window.__rtcCancelAckCount()")
+        # A retired callback is a controlled stale event, not a network replay.
+        # The old ACK itself was captured from the real sender.
+        b.evaluate("wire => window.__rtcReplayRetiredCallback(wire)", actual_ack)
+        assert b.evaluate("window.__rtcCancelAckCount()") == before
+        stale = b.evaluate("window.__rtcReceiveEvidence()")
+        assert stale["sameJob"] and stale["sameChannel"] and stale["received"] == prefix and stale["receiving"], stale
+        # Repeat the real earlier ACK over the currently verified ordered RTC path.
+        # This deliberate duplicate control must not cancel the new retry.
+        assert a.evaluate("wire => window.__rtcSendLateAck(wire)", actual_ack)
+        b.wait_for_function("count => window.__rtcCancelAckCount() > count", arg=before, timeout=8000)
+        late = b.evaluate("window.__rtcReceiveEvidence()")
+        assert late["sameJob"] and late["sameChannel"] and late["received"] == prefix and late["receiving"], late
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    verify_ordinary_download(b, row(names[1]), *fixtures[1])
+    verify_ordinary_download(b, row(names[0]), *fixtures[0])
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[2,0],[3,0],[4,0],[2,0]], requests
+    outcomes = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
+    assert all(r["phase"] == "verified" and r["saveReady"] and r["receivedAllBytes"] for r in outcomes), outcomes
+    assert outcomes[1]["resumedBytes"] == outcomes[1]["resumeCount"] == 0, outcomes
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    final = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert final["total"] == final["unique"] == final["verified"] == 4 and not final["active"] and final["remaining"] == 0, final
+    print("ORDINARY_CANCEL_RETRY", json.dumps({"scope":"same-host-native-chromium-normal-entry",
+          "requests":requests, "cancelAckWaitedForSourceUnwind":True, "retiredCallbackIgnored":True,
+          "duplicateWireAckIgnored":True, "manualRetryOffset":0, "downloadsByteAndSha256Verified":4,
+          "firstReceiptRetained":True, "zeroByteSaved":True, "controlledSocketClose":True}), flush=True)
+    return "passed"
+
+
+def withdrawal_queue_attempt(a, b):
+    # A sender withdraws a file during an outstanding read. Hold the read
+    # briefly after the receiver sees withdrawal to exercise its queue barrier.
+    prefix = 256 * 1024
+    fixtures = [("withdraw-prior.bin", b"retained prior download"),
+                ("withdraw-target.bin", b"W" * (3 * prefix + 17)),
+                ("withdraw-next.bin", b"Q" * 16385),
+                ("withdraw-empty.bin", b"")]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    a.locator("#send-files").set_input_files([
+        {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+        for name, data in fixtures])
+    def row(name):
+        return b.locator("#incoming-requests .file-row").filter(has_text=name)
+    row(names[0]).get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    verify_ordinary_download(b, row(names[0]), *fixtures[0])
+    b.evaluate("name => window.__rtcRememberReceipt(name)", names[0])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    b.locator("#incoming-requests").get_by_role("button", name="接收全部 (3)", exact=True).click(timeout=8000)
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
+    b.wait_for_function("""offset => {
+        const e=window.__rtcReceiveEvidence();
+        return e.receiving && e.received===offset && e.native && e.verified;
+    }""", arg=prefix, timeout=8000)
+    next_requested_while_held = False
+    try:
+        a.locator("#sent-files .file-row").filter(has_text=names[1]).get_by_role(
+            "button", name="撤回", exact=True).click()
+        a.wait_for_function("() => window.__rtcSending().some(s=>s.native && s.cancelled)", timeout=8000)
+        b.wait_for_function("names => window.__rtcBatchOutcomes(names)[1].phase === 'withdrawn'",
+                            arg=names, timeout=8000)
+        try:
+            a.wait_for_function("() => window.__rtcBatchRequests().length>2", timeout=1200)
+            next_requested_while_held = True
+            # Wait for the resulting guarded terminal or queued status before releasing.
+            b.wait_for_function("names => window.__rtcBatchOutcomes(names)[2].phase==='failed'",
+                                arg=names, timeout=1500)
+        except PlaywrightTimeout:
+            pass
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    b.wait_for_function("""names=>{
+        const q=window.__rtcQueueEvidence(names);
+        return !q.active && q.remaining===0;
+    }""", arg=names, timeout=45000)
+    b.wait_for_function("() => !window.__rtcSending().length", timeout=8000)
+    a.wait_for_function("() => !window.__rtcSending().length", timeout=8000)
+    outcomes = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
+    assert outcomes[1]["phase"] == "withdrawn" and not outcomes[1]["saveReady"], outcomes
+    assert row(names[1]).get_by_role("button", name="重试", exact=True).count() == 0
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    verify_ordinary_download(b, row(names[0]), *fixtures[0])
+    before = a.evaluate("window.__rtcBatchRequests()")
+    before_phases = [(r["phase"],r["failure"]) for r in outcomes]
+    # If the composed queue failed, preserve the evidence and test explicit
+    # per-file Retry after the old sender unwinds. This is not automatic success.
+    for index in (2,3):
+        if outcomes[index]["phase"] == "failed":
+            retry = row(names[index]).get_by_role("button", name="重试", exact=True)
+            retry.click(timeout=8000)
+        verify_ordinary_download(b, row(names[index]), *fixtures[index])
+    after = a.evaluate("window.__rtcEndBatch()")
+    final = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
+    assert [r["phase"] for r in final] == ["verified","withdrawn","verified","verified"], final
+    assert not final[1]["saveReady"] and b.evaluate("window.__rtcReceiptRetained()")
+    print("ORDINARY_WITHDRAW_QUEUE", json.dumps({"scope":"same-host-native-chromium-normal-entry",
+          "nextRequestedWhileOldReadHeld":next_requested_while_held,
+          "beforeRequests":before,"beforePhases":before_phases,"afterRequests":after,
+          "withdrawnNoRetry":True,"priorReceiptRetained":True,
+          "otherDownloadsByteAndSha256Verified":3}), flush=True)
+    assert before_phases == [("verified",None),("withdrawn",None),("verified",None),("verified",None)], (
+        "unrelated queued receive failed during an active sender withdrawal", before_phases)
+    assert before == after == [[1,0],[2,0],[3,0],[4,0]], (before,after)
+    return "passed"
+
+
 def midpath_recovery_attempt(a, b):
     endpoints = [(a, b), (b, a)]
     initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page, _ in endpoints]
@@ -1188,7 +1391,8 @@ def app_attempt(browser, *, midpath=None):
                 route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
-            page.goto(BASE + ("/" if midpath in (unanswered_drain_attempt, interrupted_batch_attempt) else "/?qa=1"))
+            page.goto(BASE + ("/" if midpath in (unanswered_drain_attempt, interrupted_batch_attempt,
+                                                   cancellation_retry_attempt, withdrawal_queue_attempt) else "/?qa=1"))
             page.wait_for_function("typeof window.__rtcEvidence === 'function'")
             pages.append(page)
         a, b = pages
@@ -1275,6 +1479,15 @@ with sync_playwright() as p:
         shield_attempt(browser)
         browser.close()
         raise SystemExit(0)
+    if os.getenv("SAMEWAVE_ORDINARY_CANCEL_WITHDRAW_ONLY"):
+        cancel_result = app_attempt(browser, midpath=cancellation_retry_attempt)
+        print("ORDINARY_CANCEL_RETRY_RTC_RESULT", cancel_result, flush=True)
+        assert cancel_result == "passed", "cancel/retry acceptance requires a verified native channel"
+        withdraw_result = app_attempt(browser, midpath=withdrawal_queue_attempt)
+        print("ORDINARY_WITHDRAW_QUEUE_RTC_RESULT", withdraw_result, flush=True)
+        assert withdraw_result == "passed", "withdrawal acceptance requires a verified native channel"
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_ORDINARY_DOUBLE_SOCKET_ONLY"):
         result = app_attempt(browser, midpath=interrupted_batch_attempt)
         print("ORDINARY_DOUBLE_SOCKET_RTC_RESULT", result, flush=True)
@@ -1322,4 +1535,10 @@ with sync_playwright() as p:
     double_socket_result = app_attempt(browser, midpath=interrupted_batch_attempt)
     print("ORDINARY_DOUBLE_SOCKET_RTC_RESULT", double_socket_result, flush=True)
     assert double_socket_result == "passed", "double-close acceptance requires a strictly verified native channel"
+    cancel_result = app_attempt(browser, midpath=cancellation_retry_attempt)
+    print("ORDINARY_CANCEL_RETRY_RTC_RESULT", cancel_result, flush=True)
+    assert cancel_result == "passed", "cancel/retry acceptance requires a verified native channel"
+    withdraw_result = app_attempt(browser, midpath=withdrawal_queue_attempt)
+    print("ORDINARY_WITHDRAW_QUEUE_RTC_RESULT", withdraw_result, flush=True)
+    assert withdraw_result == "passed", "withdrawal acceptance requires a verified native channel"
     browser.close()
