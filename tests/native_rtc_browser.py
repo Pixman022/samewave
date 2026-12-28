@@ -984,6 +984,14 @@ def withdrawal_queue_attempt(a, b):
     }""", arg=names, timeout=45000)
     b.wait_for_function("() => !window.__rtcSending().length", timeout=8000)
     a.wait_for_function("() => !window.__rtcSending().length", timeout=8000)
+    # Queue/sender emptiness can occur between jobs or before the final async
+    # checksum settles. Snapshot only terminal outcomes, including failures:
+    # waiting for all verified here would conceal the pre-fix sender-busy race.
+    b.wait_for_function("""names => {
+        const outcomes=window.__rtcBatchOutcomes(names);
+        return [0,2,3].every(i=>['verified','failed'].includes(outcomes[i]?.phase))
+            && outcomes[1]?.phase==='withdrawn';
+    }""", arg=names, timeout=45000)
     outcomes = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
     assert outcomes[1]["phase"] == "withdrawn" and not outcomes[1]["saveReady"], outcomes
     assert row(names[1]).get_by_role("button", name="重试", exact=True).count() == 0
