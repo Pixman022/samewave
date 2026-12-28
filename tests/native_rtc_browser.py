@@ -167,6 +167,7 @@ window.__rtcPickerFixture=async()=>{
 FAULT_INSTRUMENT = """
 const nativeHandleServer = handleServer;
 let heldAck = null, fault = null, pinned = null, releaseRead = null;
+let verifiedReceipt = null;
 function receiveEvidence() {
   const job = state.active, peer = job && state.peers.get(job.peerId);
   const health = diagnosticsSnapshot().signalKeepalive;
@@ -253,6 +254,14 @@ window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
 window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
 // Observe only these synthetic fixtures from within the app module scope.
 window.__rtcBatchOutcomes=names=>names.map(name=>receiveJobOutcome(state.jobs.find(j=>j.name===name)));
+window.__rtcBatchReport=()=>diagnosticsSnapshot().receive;
+window.__rtcRememberReceipt=name=>{
+  const job=state.jobs.find(j=>j.name===name);
+  if (!job?.url || job.received!==job.size) throw Error('no verified receipt to retain');
+  verifiedReceipt={job,url:job.url};
+};
+window.__rtcReceiptRetained=()=>!!verifiedReceipt && state.jobs.includes(verifiedReceipt.job) &&
+  verifiedReceipt.job.url===verifiedReceipt.url && verifiedReceipt.job.received===verifiedReceipt.job.size;
 window.__rtcObserveBatch=names=>{
   const original=startSendingFile, requests=[];
   startSendingFile=(peer, request)=>{
@@ -300,6 +309,7 @@ window.__rtcResumeEvidence=name=>{
     sameJob:!!pinned && job===pinned.job,
     newSocket:!!pinned && !!state.ws && state.ws!==pinned.ws,
     newPeer:!!pinned && !!peer && peer!==pinned.peer,
+    newChannel:!!pinned && !!peer?.channel && peer.channel!==pinned.channel,
     native:peer?.channel instanceof RTCDataChannel,
     verified:!!peer?.ready && !!peer?.verified && !!peer?.remoteReady,
     resumedBytes:job?.resumedBytes||0,resumeCount:job?.resumeCount||0,
@@ -718,6 +728,88 @@ def unanswered_drain_attempt(a, b):
     return "passed"
 
 
+def interrupted_batch_attempt(a, b):
+    # Normal-entry R10 + R11 on one CI host. The first interruption emulates browser offline
+    # and closes the signaling socket. The second catches file 2 in flight
+    # with file 1 already verified and files 3–6 still waiting.
+    prefix = 256 * 1024
+    fixtures = [(f"double-break-{i}.bin", bytes([i]) * size) for i, size in
+                enumerate([3*prefix+1, 2*prefix+17, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    resume_offsets = []
+    for index in (0, 1):
+        if index:
+            a.wait_for_function("() => window.__rtcSourceHeld()", timeout=45000)
+            b.wait_for_function("""() => {
+              const e=window.__rtcReceiveEvidence();
+              return e.receiving && e.received===256*1024 && e.native && e.verified;
+            }""", timeout=8000)
+            pinned = b.evaluate("window.__rtcPinReceive()")
+            # Save the first completed file while the second actual source read is held.
+            first = b.locator("#incoming-requests .file-row").filter(has_text=names[0])
+            verify_ordinary_download(b, first, names[0], fixtures[0][1])
+            b.evaluate("name => window.__rtcRememberReceipt(name)", names[0])
+        queue = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+        assert queue["verified"] == index and queue["remaining"] == 5-index, queue
+        assert queue["total"] == queue["unique"] == 6, queue
+        assert pinned["received"] == prefix and queue["active"] and pinned["native"] and pinned["verified"], (pinned, queue)
+        outcomes = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
+        assert all(r["phase"] == "waiting" and not r["saveReady"] and not r["receivedAllBytes"]
+                   for r in outcomes[index+1:-1]), outcomes
+        try:
+            if index == 0:
+                b.context.set_offline(True)
+                offline = time.monotonic()
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                                arg=pinned["disconnects"], timeout=8000)
+            if index == 0:
+                time.sleep(max(0, offline + 10 - time.monotonic()))
+                assert not b.evaluate("window.__rtcEvidence().signal")
+        finally:
+            try:
+                a.evaluate("window.__rtcReleaseSource()")
+            finally:
+                if index == 0:
+                    b.context.set_offline(False)
+        b.wait_for_function("name => window.__rtcResumeEvidence(name).saved",
+                            arg=names[index], timeout=45000)
+        resume = b.evaluate("name => window.__rtcResumeEvidence(name)", names[index])
+        assert all(resume[k] for k in ("sameJob","newSocket","newPeer","newChannel","native","verified")), resume
+        assert resume["resumedBytes"] == prefix and resume["resumeCount"] == 1, resume
+        assert resume["disconnects"] > pinned["disconnects"], resume
+        resume_offsets.append(resume["resumedBytes"])
+        if index:
+            assert b.evaluate("window.__rtcReceiptRetained()"), "first verified receipt lost after second close"
+
+    # Re-read the retained first receipt and save all other files, including 0 bytes.
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,prefix],[2,0],[2,prefix],[3,0],[4,0],[5,0],[6,0]], requests
+    report = b.evaluate("window.__rtcBatchReport()")
+    records = report["recent"]
+    assert len(records) == report["totalJobs"] == 6 and report["omittedJobs"] == 0, report
+    assert all(r["phase"] == "verified" and r["saveReady"] and r["receivedAllBytes"]
+               and r["failure"] is None for r in records), records
+    for key in ("connectionRestarts", "resumeCount"):
+        assert [r[key] for r in records] == [1,1,0,0,0,0], records
+    assert [r["resumedBytes"] for r in records] == [prefix,prefix,0,0,0,0], records
+    final = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert final["total"] == final["unique"] == final["verified"] == 6, final
+    assert final["remaining"] == 0 and not final["active"], final
+    print("ORDINARY_DOUBLE_SOCKET_BATCH", json.dumps({"scope":"same-host-native-chromium-normal-entry",
+          "requests":requests, "resumeOffsets":resume_offsets, "downloadsByteAndSha256Verified":6,
+          "priorVerifiedReceiptRetained":True, "firstSavedBeforeSecondClose":True,
+          "disconnects":final["disconnects"], "zeroByteDownloadVerified":True}), flush=True)
+    return "passed"
+
+
 def midpath_recovery_attempt(a, b):
     endpoints = [(a, b), (b, a)]
     initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page, _ in endpoints]
@@ -1096,7 +1188,7 @@ def app_attempt(browser, *, midpath=None):
                 route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
-            page.goto(BASE + ("/" if midpath is unanswered_drain_attempt else "/?qa=1"))
+            page.goto(BASE + ("/" if midpath in (unanswered_drain_attempt, interrupted_batch_attempt) else "/?qa=1"))
             page.wait_for_function("typeof window.__rtcEvidence === 'function'")
             pages.append(page)
         a, b = pages
@@ -1183,6 +1275,12 @@ with sync_playwright() as p:
         shield_attempt(browser)
         browser.close()
         raise SystemExit(0)
+    if os.getenv("SAMEWAVE_ORDINARY_DOUBLE_SOCKET_ONLY"):
+        result = app_attempt(browser, midpath=interrupted_batch_attempt)
+        print("ORDINARY_DOUBLE_SOCKET_RTC_RESULT", result, flush=True)
+        browser.close()
+        assert result == "passed", "double-close acceptance requires a strictly verified native channel"
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_ORDINARY_DRAIN_REPLACEMENT_ONLY"):
         result = app_attempt(browser, midpath=unanswered_drain_attempt)
         print("ORDINARY_DRAIN_REPLACEMENT_RTC_RESULT", result, flush=True)
@@ -1221,4 +1319,7 @@ with sync_playwright() as p:
     print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
     print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
+    double_socket_result = app_attempt(browser, midpath=interrupted_batch_attempt)
+    print("ORDINARY_DOUBLE_SOCKET_RTC_RESULT", double_socket_result, flush=True)
+    assert double_socket_result == "passed", "double-close acceptance requires a strictly verified native channel"
     browser.close()
