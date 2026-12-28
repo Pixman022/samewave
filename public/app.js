@@ -3436,9 +3436,13 @@ function beginReceiveDrain(peer) {
       // only if a fresh, independently verified connection can be attempted.
       const stalled = drain.stalledJob;
       drain.stalledJob = null;
-      if (stalled?.recovering && !stalled.cancelled &&
-          state.jobs.includes(stalled) && stalled.peerId === peer.id &&
-          Date.now() < stalled.peerRecoveryUntil && !peer.sending.size &&
+      const stalledRecovery = stalled?.recovering && !stalled.cancelled &&
+        state.jobs.includes(stalled) && stalled.peerId === peer.id &&
+        Date.now() < stalled.peerRecoveryUntil;
+      // An active ordinary withdrawal also leaves a raw send boundary
+      // unresolved, even when the withdrawn receive is already terminal.
+      // Replacing the channel restores a fresh catalogue for future receives.
+      if ((stalledRecovery || drain.withdrawal) && !peer.sending.size &&
           replaceOrdinaryChannel(peer, peer.channel, 'drain-reconnect')) return;
       for (const job of state.jobs) {
         if (job.peerId !== peer.id || !job.recovering) continue;
@@ -4368,7 +4372,29 @@ function withdrawPeerFile(peerId, offerId, fileId) {
     if (!offer.files.length) state.offers.delete(key);
   }
   if (state.active?.peerId === peerId && state.active?.offerId === offerId &&
-      state.active?.fileId === fileId) finishJob('已撤回');
+      state.active?.fileId === fileId) {
+    const active = state.active, peer = state.peers.get(peerId);
+    // The sender withdraws its catalogue entry immediately, but its old
+    // ordinary source read may still be unwinding. A file-withdraw is not
+    // an ordered send terminal. File-end already received (checking) and
+    // framed QA streams have their own safe terminal boundaries.
+    const needsDrain = !active.streamMode && !active.streamSession &&
+      active.status !== '校验中' && peer?.ready && !peer.receiveDrain;
+    finishJob('已撤回');
+    if (needsDrain) {
+      peer.receiveDrain = {nonce:null, timer:null, tries:0, failed:false, withdrawal:true};
+      // Finish the withdrawn job first, then hold only this peer's queued
+      // receives before the scheduled startNext microtask can request them.
+      // Original recovery deadlines and verified prior saves are preserved.
+      suspendReceivesForSignalRecovery(peer);
+      // There may be no queued receives yet; prevent new accepts against a
+      // stale catalogue while awaiting the same ordered barrier.
+      for (const [key, current] of state.offers) {
+        if (current.peerId === peerId) state.offers.delete(key);
+      }
+      beginReceiveDrain(peer);
+    }
+  }
   for (const job of state.jobs) {
     if (job.peerId === peerId && job.offerId === offerId && job.fileId === fileId && !job.url && !job.streamMode) {
       if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);

@@ -1453,6 +1453,193 @@ test('cancel active file waits for the sender acknowledgement before starting th
   assert.ok(controls.includes('file-canceled'));
 });
 
+// A file-withdraw is an announcement, not an ordered terminal for the
+// active raw sender. The old read can still be outstanding after revocation.
+test('active sender withdrawal waits for genuine ordered drain before consuming the same-peer queue', async()=>{
+  const t=await linkedFilePeers();
+  let releaseRead;
+  const held={size:5,slice(){return {arrayBuffer:()=>new Promise(resolve=>{releaseRead=resolve;})};}};
+  const next=new Blob(['world']), empty=new Blob([]);
+  const files=[{id:'f1',name:'withdrawn.txt',size:5},
+    {id:'f2',name:'next.txt',size:5},{id:'f3',name:'empty.txt',size:0}];
+  t.sender.state.outbound.set('offer-withdraw',new Map([['f1',held],['f2',next],['f3',empty]]));
+  t.sender.state.ownOffers.push({offerId:'offer-withdraw',files:files.map(f=>({...f}))});
+  const prior={peerId:'sender',offerId:'earlier',fileId:'prior',name:'prior.txt',size:4,
+    status:'校验通过，点击保存',received:4,url:'blob:prior',cancelled:false};
+  t.receiver.state.jobs.push(prior);
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:offer-withdraw'));
+  t.receiver.run('const offer=state.offers.get("sender:offer-withdraw");offer.files.forEach(f=>acceptFile(offer,f))');
+  await flushUntil(()=>Boolean(releaseRead)&&t.receiver.state.active?.status==='传输中');
+  t.sender.run('withdrawSharedFile("offer-withdraw","f1")');
+  await flushUntil(()=>t.b.receiveDrain?.nonce&&t.a.sending.get('f1')?.cancelled);
+  const [,withdrawn,...queued]=t.receiver.state.jobs;
+  assert.equal(withdrawn.status,'已撤回');assert.equal(withdrawn.chunks.length,0);
+  assert.equal(withdrawn.recovering,false);
+  assert.equal(t.receiver.state.active,null);
+  assert.ok(queued.every(j=>j.recovering && !j.url));
+  assert.equal(prior.url,'blob:prior');
+  assert.equal(t.receiver.state.offers.has('sender:offer-withdraw'),false);
+  assert.deepEqual(messagesOf(t.receiverMessages,'request-file').map(m=>m.fileId),['f1']);
+  const nonce=t.b.receiveDrain.nonce;
+  // A mismatched ACK and a replayed catalog cannot cross the active barrier.
+  await t.receiver.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify({
+    kind:'file-drain-ack',nonce:'obsolete-ack'}))+')');
+  await t.receiver.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify({
+    kind:'file-list',offerId:'offer-withdraw',files}))+')');
+  assert.equal(t.b.receiveDrain.nonce,nonce);
+  assert.equal(t.receiver.state.offers.size,0);
+  assert.deepEqual(messagesOf(t.receiverMessages,'request-file').map(m=>m.fileId),['f1']);
+  for(let i=0;i<2;i++)fireReceiverDrainTimer(t);
+  await flushUntil(()=>messagesOf(t.receiverMessages,'file-drain-request').length===3);
+  assert.equal(messagesOf(t.senderMessages,'file-drain-ack').length,0);
+  await flushUntil(()=>t.a.transferEvents?.['file-drain-request:received']===3);
+  releaseRead(new TextEncoder().encode('hello').buffer);
+  await flushUntil(()=>queued.every(j=>j.url));
+  assert.equal(t.b.receiveDrain,null);
+  assert.deepEqual(messagesOf(t.receiverMessages,'request-file').map(m=>m.fileId),['f1','f2','f3']);
+  assert.equal(messagesOf(t.senderMessages,'file-drain-ack').length,1);
+  assert.equal(await t.receiver.savedBlobs[0].text(),'world');
+  assert.equal(t.receiver.savedBlobs[1].size,0);
+  assert.equal(prior.url,'blob:prior');
+  assert.equal(withdrawn.status,'已撤回');
+  t.receiver.run('retryJob(state.jobs[1])');
+  assert.deepEqual(messagesOf(t.receiverMessages,'request-file').map(m=>m.fileId),['f1','f2','f3']);
+});
+
+test('withdrawal holds only one peer queue and leaves other peer receives independent',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  await t.run('createPeer("other","Phone",true,"gen-other")');
+  const p=t.state.peers.get('sender'), other=t.state.peers.get('other');
+  p.ready=true;p.channel.readyState='open';
+  other.ready=true;other.channel.readyState='open';
+  const controls=[],otherControls=[];
+  p.channel.send=data=>controls.push(data);
+  other.channel.send=data=>otherControls.push(data);
+  t.run(`state.jobs=[
+    {peerId:'sender',offerId:'offer-a',fileId:'withdraw',name:'withdraw.bin',size:32768,status:'传输中',received:16384,chunks:[new ArrayBuffer(16384)],resumeEligible:true,url:null},
+    {peerId:'sender',offerId:'offer-a',fileId:'next',name:'next.bin',size:1,status:'排队中',received:0,chunks:[],url:null},
+    {peerId:'other',offerId:'offer-b',fileId:'other',name:'other.bin',size:1,status:'排队中',received:0,chunks:[],url:null}];
+    state.active=state.jobs[0];state.queue=state.jobs.slice(1);
+    state.offers.set('sender:offer-a',{peerId:'sender',offerId:'offer-a',files:[]});
+    state.offers.set('other:offer-b',{peerId:'other',offerId:'offer-b',files:[]});`);
+  t.run('withdrawPeerFile("sender","offer-a","withdraw")');
+  await flushUntil(()=>t.state.active?.fileId==='other');
+  assert.equal(t.state.jobs[0].status,'已撤回');
+  assert.equal(t.state.jobs[1].recovering,true);
+  assert.equal(t.state.jobs[1].peerRecoveryCount||0,0);
+  assert.equal(t.state.active,t.state.jobs[2]);
+  assert.equal(t.state.offers.has('other:offer-b'),true);
+  assert.deepEqual(messagesOf(controls,'request-file'),[]);
+  assert.deepEqual(messagesOf(otherControls,'request-file').map(m=>m.fileId),['other']);
+  assert.equal(messagesOf(controls,'file-drain-request').length,1);
+  const deadline=t.state.jobs[1].peerRecoveryUntil;
+  t.run('withdrawPeerFile("sender","offer-a","withdraw")');
+  assert.equal(t.state.jobs[1].peerRecoveryUntil,deadline);
+  assert.equal(messagesOf(controls,'file-drain-request').length,1,'duplicate withdrawal must not restart drain');
+});
+
+for(const scenario of ['replace','no queued','exhausted','opposite send']){
+  test('withdrawal drain expiry remains bounded and fail closed: '+scenario,async()=>{
+    const t=await linkedFilePeers({realRoutePolicy:true});
+    const peer=t.b;
+    peer.pc.getStats=async()=>goodPathStats();peer.localReadySent=true;peer.readyAt=Date.now();peer.initiator=true;
+    peer.attempt=scenario==='exhausted'?4:1;
+    if(scenario==='opposite send')peer.sending.set('unrelated-send',{stream:false});
+    let closes=0;
+    peer.channel.close=()=>{closes++;peer.channel.readyState='closing';};
+    peer.channel.send=data=>t.receiverMessages.push(data);
+    const target={peerId:'sender',offerId:'batch',fileId:'withdraw',name:'withdraw.bin',size:32768,
+      received:16384,chunks:[],status:'传输中',url:null,cancelled:false};
+    const next={peerId:'sender',offerId:'batch',fileId:'next',name:'next.bin',size:1,
+      received:0,chunks:[],status:'排队中',url:null,cancelled:false};
+    const prior={peerId:'sender',offerId:'old',fileId:'prior',name:'prior.bin',size:4,
+      received:4,status:'校验通过，点击保存',url:'blob:prior'};
+    t.receiver.state.jobs=[target,...(scenario==='no queued'?[]:[next]),prior];
+    t.receiver.state.active=target;
+    t.receiver.state.queue=scenario==='no queued'?[]:[next];
+    t.receiver.state.offers.set('sender:batch',{peerId:'sender',offerId:'batch',files:[
+      {id:'withdraw',name:'withdraw.bin',size:32768},{id:'next',name:'next.bin',size:1}]});
+    t.receiver.run('withdrawPeerFile("sender","batch","withdraw")');
+    assert.equal(target.status,'已撤回');assert.equal(target.recovering,false);
+    assert.equal(prior.url,'blob:prior');assert.equal(t.receiver.state.active,null);
+    assert.equal(t.receiver.state.offers.size,0,'even without queued jobs do not allow a new accept on the stale catalogue');
+    const deadline=next.peerRecoveryUntil, nonce=peer.receiveDrain.nonce;
+    if(scenario!=='no queued')assert.ok(deadline);
+    for(let i=0;i<3;i++)fireReceiverDrainTimer(t);
+    assert.equal(messagesOf(t.receiverMessages,'file-drain-request').length,3);
+    assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+    assert.equal(peer.receiveDrain.failed,true);
+    peer.channel.onmessage({data:JSON.stringify({kind:'file-drain-ack',nonce})});
+    assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+    assert.equal(target.status,'已撤回');assert.equal(prior.url,'blob:prior');
+    if(scenario==='exhausted'||scenario==='opposite send'){
+      assert.equal(closes,0);
+      assert.equal(next.status,'失败：旧传输未确认结束，请重新配对');
+      assert.equal(next.recovering,false);
+      if(scenario==='opposite send')assert.equal(peer.sending.size,1);
+      return;
+    }
+    assert.equal(closes,1);
+    assert.equal(peer.ready,false);
+    if(scenario!=='no queued'){
+      assert.equal(next.recovering,true);
+      assert.equal(next.peerRecoveryUntil,deadline);
+      assert.equal(next.peerRecoveryCount||0,0);
+    }
+    const timer=t.receiver.timers.get(peer.connectTimer);
+    t.receiver.timers.delete(peer.connectTimer);timer.cb();
+    await flushUntil(()=>t.receiver.state.peers.get('sender')!==peer);
+    const fresh=t.receiver.state.peers.get('sender');
+    assert.equal(fresh.attempt,2);assert.equal(fresh.verified,false);assert.equal(fresh.ready,false);
+    peer.channel.onmessage({data:JSON.stringify({kind:'file-drain-ack',nonce})});
+    peer.channel.onmessage({data:new ArrayBuffer(16384)});
+    assert.equal(t.receiver.state.active,null);
+    assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+    assert.equal(target.status,'已撤回');
+    assert.equal(prior.url,'blob:prior');
+    if(scenario!=='no queued'){
+      assert.equal(next.peerRecoveryUntil,deadline);
+      t.receiver.run(`Date=class extends Date{static now(){return ${deadline+1};}}`);
+      const expiry=t.receiver.timers.get(next.handoffRetryTimer);
+      assert.ok(expiry,'original recovery timer remains armed');
+      expiry.cb();
+      assert.equal(next.status,'失败：连接恢复超时，请手动重试');
+    }
+  });
+}
+
+test('queued, completed and post-file-end withdrawals need no ordinary drain',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const p=t.state.peers.get('sender');p.ready=true;p.channel.readyState='open';
+  const controls=[];p.channel.send=data=>controls.push(data);
+  t.run(`state.jobs=[
+      {peerId:'sender',offerId:'a',fileId:'checking',name:'checking.bin',size:1,status:'校验中',received:1,chunks:[],url:null},
+      {peerId:'sender',offerId:'a',fileId:'queued',name:'queued.bin',size:1,status:'排队中',received:0,chunks:[],url:null},
+      {peerId:'sender',offerId:'a',fileId:'next',name:'next.bin',size:1,status:'排队中',received:0,chunks:[],url:null},
+      {peerId:'sender',offerId:'a',fileId:'saved',name:'saved.bin',size:1,status:'校验通过，点击保存',received:1,chunks:[],url:'blob:saved'}];
+    state.active=state.jobs[0];state.queue=state.jobs.slice(1,3);
+    state.offers.set('sender:a',{peerId:'sender',offerId:'a',files:state.jobs.map(j=>({id:j.fileId,name:j.name,size:j.size}))});`);
+  t.run('withdrawPeerFile("sender","a","queued");withdrawPeerFile("sender","a","saved")');
+  assert.equal(t.state.active.fileId,'checking');
+  assert.ok(!p.receiveDrain);
+  assert.equal(t.state.jobs[1].status,'已撤回');
+  assert.equal(t.state.jobs[3].url,'blob:saved');
+  t.run('withdrawPeerFile("sender","a","checking")');
+  await flushUntil(()=>t.state.active?.fileId==='next');
+  assert.equal(t.state.jobs[0].status,'已撤回');
+  assert.ok(!p.receiveDrain);
+  assert.equal(messagesOf(controls,'file-drain-request').length,0);
+  assert.deepEqual(messagesOf(controls,'request-file').map(m=>m.fileId),['next']);
+  assert.equal(t.state.jobs[3].url,'blob:saved');
+});
+
 test('cancel just before file-end does not strand the job and same-file retry succeeds', async () => {
   const t=await linkedFilePeers();
   let releaseSlice;
