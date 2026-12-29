@@ -532,9 +532,76 @@ window.__rtcBenchRelease=name=>{
 """
 
 
-def inject_observation(route, *, boundary=False):
+
+# The immediately preceding formal release differs in only two application
+# hunks. Reconstruct the exact pinned blob from this isolated release fixture;
+# verify both Git object hashes BEFORE adding the normal test observers.
+# This avoids fetching an external script during a loopback-only RTC run.
+CURRENT_APP_BLOB = "6f5c98dd213c71a3a79a634e1cd210a5b0415e7a"
+PREVIOUS_APP_BLOB = "ace88b831fafaeaf9cc735babfcb6681d4b0fd23"
+PREVIOUS_APP_RELEASE = "41372c3ed84e49ded1925164d20415f815ae429b"
+PREVIOUS_APP_REVERT = (
+    ("""      const stalledRecovery = stalled?.recovering && !stalled.cancelled &&
+        state.jobs.includes(stalled) && stalled.peerId === peer.id &&
+        Date.now() < stalled.peerRecoveryUntil;
+      // An active ordinary withdrawal also leaves a raw send boundary
+      // unresolved, even when the withdrawn receive is already terminal.
+      // Replacing the channel restores a fresh catalogue for future receives.
+      if ((stalledRecovery || drain.withdrawal) && !peer.sending.size &&
+""", """      if (stalled?.recovering && !stalled.cancelled &&
+          state.jobs.includes(stalled) && stalled.peerId === peer.id &&
+          Date.now() < stalled.peerRecoveryUntil && !peer.sending.size &&
+"""),
+    ("""  if (state.active?.peerId === peerId && state.active?.offerId === offerId &&
+      state.active?.fileId === fileId) {
+    const active = state.active, peer = state.peers.get(peerId);
+    // The sender withdraws its catalogue entry immediately, but its old
+    // ordinary source read may still be unwinding. A file-withdraw is not
+    // an ordered send terminal. File-end already received (checking) and
+    // framed QA streams have their own safe terminal boundaries.
+    const needsDrain = !active.streamMode && !active.streamSession &&
+      active.status !== '校验中' && peer?.ready && !peer.receiveDrain;
+    finishJob('已撤回');
+    if (needsDrain) {
+      peer.receiveDrain = {nonce:null, timer:null, tries:0, failed:false, withdrawal:true};
+      // Finish the withdrawn job first, then hold only this peer's queued
+      // receives before the scheduled startNext microtask can request them.
+      // Original recovery deadlines and verified prior saves are preserved.
+      suspendReceivesForSignalRecovery(peer);
+      // There may be no queued receives yet; prevent new accepts against a
+      // stale catalogue while awaiting the same ordered barrier.
+      for (const [key, current] of state.offers) {
+        if (current.peerId === peerId) state.offers.delete(key);
+      }
+      beginReceiveDrain(peer);
+    }
+  }
+""", """  if (state.active?.peerId === peerId && state.active?.offerId === offerId &&
+      state.active?.fileId === fileId) finishJob('已撤回');
+"""),
+)
+
+
+def app_blob_sha(source):
+    content = source.encode("utf-8")
+    return hashlib.sha1(f"blob {len(content)}\0".encode("ascii") + content).hexdigest()
+
+
+def previous_release_source(source):
+    assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for current, previous in PREVIOUS_APP_REVERT:
+        assert source.count(current) == 1, "mixed-release fixture reverse hunk not unique"
+        source = source.replace(current, previous)
+    assert app_blob_sha(source) == PREVIOUS_APP_BLOB, "mixed-release fixture does not match previous release"
+    return source
+
+
+def inject_observation(route, *, boundary=False, previous_release=False):
     response = route.fetch()
     source = response.body().decode("utf-8")
+    if previous_release:
+        source = previous_release_source(source)
+    source_blob = app_blob_sha(source)
 
     # Scope the finish observer to the status transition, independent of
     # any diagnostics or UI bookkeeping next to that assignment.
@@ -585,7 +652,8 @@ def inject_observation(route, *, boundary=False):
         assert source.count(original) == 1, original
         source = source.replace(original, replacement)
     route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT + MIDPATH_INSTRUMENT +
-                  (MIDPATH_BOUNDARY_INSTRUMENT if boundary else ""))
+                  (MIDPATH_BOUNDARY_INSTRUMENT if boundary else "") +
+                  f"\nwindow.__rtcFixtureAppBlob={json.dumps(source_blob)};\n")
 
 
 def stage_gated_receive(a, b, name, payload, extra_files=(), *, offset=256 * 1024):
@@ -944,7 +1012,7 @@ def cancellation_retry_attempt(a, b):
     return "passed"
 
 
-def withdrawal_queue_attempt(a, b):
+def withdrawal_queue_attempt(a, b, *, mixed_release=False):
     # A sender withdraws a file during an outstanding read. Hold the read
     # briefly after the receiver sees withdrawal to exercise its queue barrier.
     prefix = 256 * 1024
@@ -969,6 +1037,9 @@ def withdrawal_queue_attempt(a, b):
         const e=window.__rtcReceiveEvidence();
         return e.receiving && e.received===offset && e.native && e.verified;
     }""", arg=prefix, timeout=8000)
+    if mixed_release:
+        mixed_pinned = b.evaluate("window.__rtcPinReceive()")
+        drain_before = b.evaluate("window.__rtcDrainSnapshot()")
     next_requested_while_held = False
     try:
         a.locator("#sent-files .file-row").filter(has_text=names[1]).get_by_role(
@@ -976,6 +1047,11 @@ def withdrawal_queue_attempt(a, b):
         a.wait_for_function("() => window.__rtcSending().some(s=>s.native && s.cancelled)", timeout=8000)
         b.wait_for_function("names => window.__rtcBatchOutcomes(names)[1].phase === 'withdrawn'",
                             arg=names, timeout=8000)
+        if mixed_release:
+            a.wait_for_function("() => window.__rtcOldSendCancelled()", timeout=8000)
+            drain_held = b.evaluate("window.__rtcDrainSnapshot()")
+            assert drain_held["drainPending"] and drain_held["drainRequestsSent"] > drain_before["drainRequestsSent"], drain_held
+            assert drain_held["drainAcksReceived"] == drain_before["drainAcksReceived"], drain_held
         try:
             a.wait_for_function("() => window.__rtcBatchRequests().length>2", timeout=1200)
             next_requested_while_held = True
@@ -1026,6 +1102,22 @@ def withdrawal_queue_attempt(a, b):
     assert before_phases == [("verified",None),("withdrawn",None),("verified",None),("verified",None)], (
         "unrelated queued receive failed during an active sender withdrawal", before_phases)
     assert before == after == [[1,0],[2,0],[3,0],[4,0]], (before,after)
+    if mixed_release:
+        drain_after = b.evaluate("window.__rtcDrainSnapshot()")
+        path = b.evaluate("name => window.__rtcStallResult(name)", names[1])
+        assert all(path[k] for k in ("sameJob","sameSocket","samePeer","sameChannel","native","verified")), path
+        assert path["disconnects"] == mixed_pinned["disconnects"], path
+        assert not next_requested_while_held, before_phases
+        assert not drain_after["drainPending"] and not drain_after["drainFailed"], drain_after
+        assert 1 <= drain_after["drainRequestsSent"] - drain_before["drainRequestsSent"] <= 3, drain_after
+        assert drain_after["drainAcksReceived"] - drain_before["drainAcksReceived"] == 1, drain_after
+        assert drain_after["drainAckDisposition"]["accepted"] - drain_before["drainAckDisposition"]["accepted"] == 1, drain_after
+        print("MIXED_ORDINARY_WITHDRAW_ACK", json.dumps({
+              "requests":after,"phases":[r["phase"] for r in final],
+              "drainRequests":drain_after["drainRequestsSent"]-drain_before["drainRequestsSent"],
+              "drainAcks":1,"acceptedAcks":1,"oldReadHeldBeforeAck":True,
+              "withdrawnNoRetry":True,"priorReceiptRetained":True,
+              "downloadsByteAndSha256Verified":3,**path}), flush=True)
     return "passed"
 
 
@@ -1113,6 +1205,34 @@ def withdrawal_replacement_attempt(a, b):
           "retiredWithdrawalCallbackReplayed":True,"withdrawnNoRetry":True,
           "priorReceiptRetained":True,"otherDownloadsByteAndSha256Verified":3,
           "requests":requests,"phases":[r["phase"] for r in outcomes],**replacement}), flush=True)
+    return "passed"
+
+
+
+def mixed_ordinary_attempt(a, b):
+    # Both pages open the *same* ordinary local signalling origin. Only A
+    # serves the pinned older app blob, representing an already-open old tab.
+    assert a.evaluate("window.__rtcFixtureAppBlob") == PREVIOUS_APP_BLOB
+    assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
+    print("MIXED_ORDINARY_RELEASES", json.dumps({
+          "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
+          "updatedRelease":"7afec5888fb7e3a3daa03fc917a9f4ec2c386e4e",
+          "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
+          "scope":"same-host-native-chromium-normal-entry"}), flush=True)
+    assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"
+    # Verify ordinary send/save in the reverse direction as a separate case.
+    # Do not claim that the old receiver has the *new* withdrawal queue fix.
+    name, data = "mixed-reverse-basic.bin", bytes(range(253)) * 17000 + b"!"
+    b.locator("#send-files").set_input_files([
+        {"name":name, "mimeType":"application/octet-stream", "buffer":data}])
+    row = a.locator("#incoming-requests .file-row").filter(has_text=name)
+    row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    verify_ordinary_download(a, row, name, data)
+    evidence = a.evaluate("names => window.__rtcBatchOutcomes(names)", [name])[0]
+    assert evidence["phase"]=="verified" and evidence["receivedAllBytes"] and evidence["saveReady"], evidence
+    print("MIXED_ORDINARY_REVERSE", json.dumps({
+          "sender":"updated","receiver":"previous","downloadsByteAndSha256Verified":1,
+          "size":len(data), "phase":evidence["phase"]}), flush=True)
     return "passed"
 
 
@@ -1489,14 +1609,17 @@ def app_attempt(browser, *, midpath=None):
     pages = []
     errors = []
     try:
-        for context in contexts:
-            context.route("**/static/app.js", lambda route: inject_observation(
-                route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
+        def observation_handler(previous_release):
+            return lambda route: inject_observation(
+                route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt),
+                previous_release=previous_release)
+        for index, context in enumerate(contexts):
+            context.route("**/static/app.js", observation_handler(midpath is mixed_ordinary_attempt and index==0))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
             page.goto(BASE + ("/" if midpath in (unanswered_drain_attempt, interrupted_batch_attempt,
                                                    cancellation_retry_attempt, withdrawal_queue_attempt,
-                                                    withdrawal_replacement_attempt) else "/?qa=1"))
+                                                    withdrawal_replacement_attempt, mixed_ordinary_attempt) else "/?qa=1"))
             page.wait_for_function("typeof window.__rtcEvidence === 'function'")
             pages.append(page)
         a, b = pages
@@ -1592,6 +1715,12 @@ with sync_playwright() as p:
         assert withdraw_result == "passed", "withdrawal acceptance requires a verified native channel"
         browser.close()
         raise SystemExit(0)
+    if os.getenv("SAMEWAVE_MIXED_ORDINARY_ONLY"):
+        result = app_attempt(browser, midpath=mixed_ordinary_attempt)
+        print("MIXED_ORDINARY_RTC_RESULT", result, flush=True)
+        browser.close()
+        assert result == "passed", "mixed-release acceptance requires a verified native channel"
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_ORDINARY_WITHDRAW_REPLACEMENT_ONLY"):
         result = app_attempt(browser, midpath=withdrawal_replacement_attempt)
         print("ORDINARY_WITHDRAW_REPLACEMENT_RTC_RESULT", result, flush=True)
@@ -1654,4 +1783,7 @@ with sync_playwright() as p:
     replacement_result = app_attempt(browser, midpath=withdrawal_replacement_attempt)
     print("ORDINARY_WITHDRAW_REPLACEMENT_RTC_RESULT", replacement_result, flush=True)
     assert replacement_result == "passed", "withdrawal replacement acceptance requires a verified native channel"
+    mixed_result = app_attempt(browser, midpath=mixed_ordinary_attempt)
+    print("MIXED_ORDINARY_RTC_RESULT", mixed_result, flush=True)
+    assert mixed_result == "passed", "mixed-release acceptance requires a verified native channel"
     browser.close()
