@@ -143,6 +143,11 @@ window.__rtcEvidence=()=>({
   signal:state.ws?.readyState===WebSocket.OPEN,
   jobs:state.jobs.length,offers:state.offers.size
 });
+window.__rtcShieldTakeoverEvidence=()=>({
+  owner:!mirroredRoom, resumed:state.lastRoomEntry==='resumed',
+  unknown:state.shieldPolicyUncertain,
+  blockedCount:[...state.peers.values()].filter(fileExchangeBlocked).length
+});
 window.__rtcPickerFixture=async()=>{
   const root=await navigator.storage.getDirectory();
   const name='rtc-app-fixture.bin';
@@ -1573,9 +1578,63 @@ def shield_attempt(browser):
         a.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
         assert "新设备已加入配对：Shield Device B" not in a.locator("#toast-message").text_content()
         assert row(b,"shield-a-new.bin").count()==0
+        # Simulate a read failure of the shield policy only in the waiting
+        # follower. Existing session/exit storage and real browser locking,
+        # signalling and RTC path checks are unchanged.
+        follower.evaluate("""() => {
+          const get=Storage.prototype.getItem;
+          const key='samewave-shields:' + document.querySelector('#room-code-input').value;
+          const stored=JSON.parse(get.call(localStorage,key));
+          if (!Array.isArray(stored?.peers) || stored.peers.length!==1)
+            throw Error('expected persisted shield before takeover');
+          let fail=true, misses=0;
+          Storage.prototype.getItem=function(k) {
+            if (fail && this===localStorage && k===key) {
+              misses++;
+              throw new DOMException('test shield storage read unavailable','SecurityError');
+            }
+            return get.call(this,k);
+          };
+          window.__rtcShieldStorageMisses=()=>misses;
+          window.__rtcRestoreShieldStorage=()=>{fail=false;};
+        }""")
         a.close()
         native_ready(follower)
+        follower.locator("#peer-list .device-status").filter(has_text="屏蔽设置待确认").first.wait_for()
+        assert follower.locator("#peer-list .device-status").filter(has_text="屏蔽设置待确认").count()==2
+        assert follower.evaluate("window.__rtcShieldStorageMisses()")>0
+        assert follower.evaluate("window.__rtcShieldTakeoverEvidence()")=={
+            "owner":True,"resumed":True,"unknown":True,"blockedCount":2}
+        # Both directions fail closed while the policy cannot be read.
+        # B and C still exchange normally, so a missing catalogue at A cannot
+        # be explained simply by a global signalling or transport failure.
+        uncertain_out=b"share during unconfirmed block settings"
+        unaffected=b"unblocked C to B while A policy uncertain"
+        share(follower,"shield-uncertain-out.bin",uncertain_out)
+        follower.locator("#sent-files").get_by_text("shield-uncertain-out.bin",exact=True).wait_for(state="attached")
+        share(c,"shield-uncertain-in.bin",unaffected)
+        verify_receive(b,"shield-uncertain-in.bin",unaffected)
+        assert row(b,"shield-uncertain-out.bin").count()==0
+        assert row(c,"shield-uncertain-out.bin").count()==0
+        assert row(follower,"shield-uncertain-in.bin").count()==0
+        # Retry via actual UI: authoritative local policy restores only C.
+        follower.evaluate("window.__rtcRestoreShieldStorage()")
+        follower.locator("#peer-list .device-row").filter(has_text="Shield Device C").get_by_role(
+            "button",name="重新读取屏蔽设置",exact=True).click()
         follower.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
+        block_button(follower,"屏蔽 Shield Device C").wait_for()
+        assert follower.evaluate("window.__rtcShieldTakeoverEvidence()")=={
+            "owner":True,"resumed":True,"unknown":False,"blockedCount":1}
+        verify_receive(c,"shield-uncertain-out.bin",uncertain_out)
+        follower.locator("#receive-tab").click()
+        verify_receive(follower,"shield-uncertain-in.bin",unaffected)
+        assert row(b,"shield-uncertain-out.bin").count()==0
+        verify_ordinary_download(follower,row(follower,"shield-saved.bin"),"shield-saved.bin",saved_payload)
+        print("SHIELD_TAKEOVER_STORAGE_RTC_RESULT", json.dumps({
+            "scope":"same-host-native-chromium-normal-entry",
+            "failedReadObserved":True,"allFileExchangeClosed":True,
+            "unaffectedPeerDownload":True,"restoredUnblockedPeerOnly":True,
+            "independentDownloadsByteAndSha256Verified":4,"priorCopyRetained":True}), flush=True)
         # Foreground mobile peer UI in English, including the action and status.
         follower.locator("#room-language").click()
         block_button(follower,"Unblock Shield Device B").wait_for()
@@ -1786,4 +1845,5 @@ with sync_playwright() as p:
     mixed_result = app_attempt(browser, midpath=mixed_ordinary_attempt)
     print("MIXED_ORDINARY_RTC_RESULT", mixed_result, flush=True)
     assert mixed_result == "passed", "mixed-release acceptance requires a verified native channel"
+    shield_attempt(browser)
     browser.close()
