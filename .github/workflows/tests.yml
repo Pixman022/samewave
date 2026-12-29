@@ -77,6 +77,27 @@ jobs:
               raise SystemExit('isolated RTC test server did not become healthy')
           PY
           LAN_ROOM_TEST_URL=http://127.0.0.1:8766 python -u tests/native_rtc_browser.py
+      - name: Native Chromium local shield and mirror storage fault (same host)
+        run: |
+          # Native reliability suite intentionally performs many joins.
+          # Use a fresh local server for this gate; keep all rate limits.
+          PORT=8767 python server.py > "$RUNNER_TEMP/lan-room-shield.log" 2>&1 &
+          shield_pid=$!
+          trap 'kill "$shield_pid" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import time
+          from urllib.request import urlopen
+          for _ in range(40):
+              try:
+                  with urlopen('http://127.0.0.1:8767/health', timeout=1) as response:
+                      assert response.status == 200
+                  break
+              except Exception:
+                  time.sleep(0.3)
+          else:
+              raise SystemExit('isolated shield test server did not become healthy')
+          PY
+          SAMEWAVE_LOCAL_SHIELD_ONLY=1 LAN_ROOM_TEST_URL=http://127.0.0.1:8767 python -u tests/native_rtc_browser.py
       - name: Upload harmless test screenshots
         if: always()
         uses: actions/upload-artifact@v4

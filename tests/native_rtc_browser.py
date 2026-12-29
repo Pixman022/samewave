@@ -1490,7 +1490,15 @@ def shield_attempt(browser):
             page.goto(BASE + "/")  # ordinary entry, never QA mode
             page.locator("#room-code-input").fill(code)
             page.locator("#enter-room").click()
-            page.locator("#room-screen").wait_for(state="visible", timeout=20000)
+            try:
+                page.locator("#room-screen").wait_for(state="visible", timeout=20000)
+            except PlaywrightTimeout:
+                print("SHIELD_ENTRY_FAILED",json.dumps({
+                    "feedback":page.locator("#feedback").inner_text(),
+                    "toast":page.locator("#toast-message").text_content(),
+                    "signal":page.evaluate("window.__rtcEvidence().signal"),
+                    "pageErrors":errors},ensure_ascii=False),flush=True)
+                raise
 
         for index, context in enumerate(contexts):
             context.add_init_script("localStorage.setItem('lan-room-device-name', " +
@@ -1845,5 +1853,4 @@ with sync_playwright() as p:
     mixed_result = app_attempt(browser, midpath=mixed_ordinary_attempt)
     print("MIXED_ORDINARY_RTC_RESULT", mixed_result, flush=True)
     assert mixed_result == "passed", "mixed-release acceptance requires a verified native channel"
-    shield_attempt(browser)
     browser.close()
