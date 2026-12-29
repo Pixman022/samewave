@@ -611,6 +611,97 @@ class RoomLifecycleIntegrationTests(AioHTTPTestCase):
         await self.until(lambda: code not in self.registry.rooms)
 
 
+    async def test_pairing_locator_does_not_grant_identity_or_cross_room_signalling(self):
+        # A pairing code intentionally admits equal fresh members. Knowing a
+        # member ID or copying its display name must not authenticate a resume.
+        # Use only this test server and four synthetic client identities.
+        sockets = []
+        try:
+            a, original = await self.enter("1234", "Device")
+            sockets.append(a)
+            b, neighbour = await self.enter("1234", "Neighbour")
+            sockets.append(b)
+            self.assertEqual((await a.receive_json(timeout=2))["type"], "peer-online")
+            c, fresh = await self.enter("1234", "Device", previous={
+                "id": original["id"], "token": "incorrect-session-token",
+            })
+            sockets.append(c)
+            self.assertFalse(fresh["created"])
+            for field in ("id", "token", "generation"):
+                self.assertNotEqual(fresh[field], original[field])
+            self.assertEqual({p["id"] for p in fresh["peers"]},
+                             {original["id"], neighbour["id"]})
+            for peer in fresh["peers"]:
+                self.assertEqual(set(peer), {"id", "name", "generation"})
+            for socket in (a, b):
+                self.assertEqual(await socket.receive_json(timeout=2), {
+                    "type": "peer-online", "id": fresh["id"],
+                    "generation": fresh["generation"], "name": "Device", "resumed": False,
+                })
+            self.assertEqual({m.id for m in self.registry.rooms["1234"].online()},
+                             {original["id"], neighbour["id"], fresh["id"]})
+
+            # An application envelope cannot impersonate the actual joined
+            # sender; the server derives sender identity from its WebSocket.
+            await c.send_json({
+                "type": "signal", "to": neighbour["id"],
+                "toGeneration": neighbour["generation"],
+                "from": original["id"], "fromGeneration": original["generation"],
+                "signal": {"type": "offer", "attempt": 1, "sdp": "fixture-same-room"},
+            })
+            self.assertEqual(await b.receive_json(timeout=2), {
+                "type": "signal", "from": fresh["id"],
+                "fromGeneration": fresh["generation"],
+                "signal": {"type": "offer", "attempt": 1, "sdp": "fixture-same-room"},
+            })
+
+            # Even the original valid credential is scoped to its room.
+            # Admission to a different room creates a fresh identity, and
+            # the original room's known member/generation cannot be targeted.
+            d, other = await self.enter("5678", "Device", previous=original)
+            sockets.append(d)
+            self.assertTrue(other["created"])
+            self.assertEqual(other["peers"], [])
+            for field in ("id", "token", "generation"):
+                self.assertNotEqual(other[field], original[field])
+            self.assertEqual({m.id for m in self.registry.rooms["5678"].online()}, {other["id"]})
+            await d.send_json({
+                "type": "signal", "to": neighbour["id"],
+                "toGeneration": neighbour["generation"],
+                "from": original["id"], "fromGeneration": original["generation"],
+                "signal": {"type": "offer", "attempt": 1, "sdp": "fixture-other-room"},
+            })
+            self.assertEqual(await d.receive_json(timeout=2), {
+                "type": "peer-unavailable", "id": neighbour["id"],
+                "generation": neighbour["generation"],
+            })
+            # If presence or signalling leaked to B/A it would precede this
+            # ordered keepalive reply. No sleep-based negative assertion.
+            for index, socket in enumerate((a, b), start=1):
+                await socket.send_json({"type": "keepalive", "seq": index})
+                self.assertEqual(await socket.receive_json(timeout=2),
+                                 {"type": "keepalive-ack", "seq": index})
+
+            # The original authenticated socket remains live, with unchanged
+            # identity and generation, and can still send legitimate signals.
+            await a.send_json({
+                "type": "signal", "to": neighbour["id"],
+                "toGeneration": neighbour["generation"],
+                "signal": {"type": "offer", "attempt": 1, "sdp": "fixture-original-member"},
+            })
+            self.assertEqual(await b.receive_json(timeout=2), {
+                "type": "signal", "from": original["id"],
+                "fromGeneration": original["generation"],
+                "signal": {"type": "offer", "attempt": 1, "sdp": "fixture-original-member"},
+            })
+            self.assertEqual({m.id for m in self.registry.rooms["1234"].online()},
+                             {original["id"], neighbour["id"], fresh["id"]})
+        finally:
+            for socket in reversed(sockets):
+                await socket.close()
+        await self.until(lambda: not self.registry.rooms)
+
+
 class SignallingTests(AioHTTPTestCase):
     async def get_application(self):
         return create_app()
