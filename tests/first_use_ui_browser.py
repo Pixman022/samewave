@@ -211,7 +211,14 @@ def save_once(page,index,payload):
 FOCUS_GEOMETRY="""
 ()=>{
   const el=document.activeElement, row=el?.closest('.file-row');
-  if(!row) return {rowName:null,action:el?.id||el?.tagName,focusVisible:!!el?.matches(':focus-visible')};
+  if(!row) {
+    const header=document.querySelector('.site-header'), hr=header.getBoundingClientRect();
+    return {rowName:null,action:el?.id||el?.tagName,focusVisible:!!el?.matches(':focus-visible'),
+      viewport:{width:innerWidth,height:innerHeight},scrollY,
+      header:{top:Math.round(hr.top*10)/10,bottom:Math.round(hr.bottom*10)/10},
+      sticky:getComputedStyle(header).position==='sticky',
+      toastVisible:!document.getElementById('toast').hidden};
+  }
   const rect=el.getBoundingClientRect(), header=document.querySelector('.site-header'),
     hr=header.getBoundingClientRect(), sticky=getComputedStyle(header).position==='sticky',
     shown=!document.getElementById('toast').hidden;
@@ -280,6 +287,7 @@ def focus_case(sender,page,index,tag):
         (/分享了 1 个文件/.test(text)||/shared 1 file/.test(text)) &&
         getComputedStyle(document.querySelector('.site-header')).position==='sticky';
     }""",timeout=12000)
+    beforeBring=focused(page)
     page.bring_to_front()
     during=focused(page)
     page.screenshot(path=str(ART/f"focus-{tag}-during.png"),animations="disabled")
@@ -291,10 +299,10 @@ def focus_case(sender,page,index,tag):
     page.screenshot(path=str(ART/f"focus-{tag}-shift-tab.png"),animations="disabled")
     assert all(x.get("toastVisible") for x in (during,forward,backward)),(during,forward,backward)
     expected_forward=f"ui-review-{index+1:02}.txt"
-    remains=during.get("rowName")==target and during.get("action")==before["action"]
+    remains=all(x.get("rowName")==target and x.get("action")==before["action"] for x in (beforeBring,during))
     navigation=forward.get("rowName")==expected_forward and backward.get("rowName")==target
     record={"tag":tag,"focusRetained":remains,"tabNavigationExpected":navigation,"before":before,
-            "during":during,"tab":forward,"shiftTab":backward}
+            "beforeBringToFront":beforeBring,"during":during,"tab":forward,"shiftTab":backward}
     # The finding is a measured result, not a harness failure. Unexpected
     # focus loss is recorded even if the overlay disappears with time.
     record["obscuredStages"]=[stage for stage in ("during","tab","shiftTab")
