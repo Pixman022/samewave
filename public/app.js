@@ -231,6 +231,7 @@ const englishMessages = {
   "正在终止流式接收": "Stopping streaming receive",
   "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",
   "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",
+  "暂时无法确认是原发送设备。请确认来源后重新接收。": "The original sender could not be verified. Confirm the source and receive again.",
   "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",
   "原下载数据不可用": "Previous download data unavailable",
   "文件通道已断开": "File channel disconnected",
@@ -3528,7 +3529,8 @@ function noteRecoveryCatalogBlocked(peer, msg, reason) {
 function noteRecoveryCatalog(offer) {
   for (const job of state.jobs) {
     const trace = receiveRecoveryEvidence.get(job);
-    if (!trace || (!job.recovering && trace.terminal?.reason !== 'recovery-timeout')) continue;
+    if (!trace || job.peerId !== offer.peerId ||
+        (!job.recovering && trace.terminal?.reason !== 'recovery-timeout')) continue;
     if (job.offerId !== offer.offerId) {
       if (job.peerId === offer.peerId && job.recovering) noteRecoveryBlocked(job, 'different-offer');
       continue;
@@ -3699,7 +3701,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
 function restartHandoffReceives(offer) {
   const peer = state.peers.get(offer.peerId);
   if (!peerTransferReady(peer) || peer.receiveDrain) return;
-  let restored = 0, expired = 0;
+  let restored = 0, expired = 0, sourceChanged = 0;
   for (const job of state.jobs) {
     if (!job.recovering || job.cancelled || job.url ||
         job.offerId !== offer.offerId) continue;
@@ -3712,7 +3714,23 @@ function restartHandoffReceives(offer) {
       noteRecoveryBlocked(job, 'file-not-pending');
       continue;
     }
-    job.peerId = offer.peerId;
+    // A different member session requires a new explicit receive decision,
+    // even when a surviving sender page still has its original File handles.
+    // Do not rebind the old receipt or carry its prefix onto a new source.
+    if (job.peerId !== offer.peerId) {
+      clearTimeout(job.handoffRetryTimer);
+      job.handoffRetryTimer = null;
+      job.recovering = false;
+      job.peerRecoveryUntil = null;
+      discardReceivePrefix(job);
+      job.received = 0;
+      job.status = '失败：暂时无法确认是原发送设备。请确认来源后重新接收。';
+      const old = originalRetryFile(job);
+      if (old) old.status = 'failed';
+      noteRecoveryTerminal(job);
+      sourceChanged += 1;
+      continue;
+    }
     // A foregrounded browser can dispatch catalog replay before a delayed
     // recovery timer. Do not auto-request after the original wait expired.
     if (job.peerRecoveryUntil != null && Date.now() >= job.peerRecoveryUntil) {
@@ -3747,7 +3765,7 @@ function restartHandoffReceives(offer) {
     notify(`连接已恢复，正在重新接收 ${restored} 个未完成文件`);
     renderRoomFiles();
     startNext();
-  } else if (expired) renderRoomFiles();
+  } else if (expired || sourceChanged) renderRoomFiles();
 }
 function acceptFile(offer, file) {
   if (fileExchangeBlocked(state.peers.get(offer.peerId))) return;
@@ -4646,6 +4664,7 @@ function receiveFailureCode(job) {
     '失败：设备连接断开', '失败：设备暂不可用',
     '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';
   if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';
+  if (status === '失败：暂时无法确认是原发送设备。请确认来源后重新接收。') return 'source-unconfirmed';
   if (status === '失败：连接恢复超时，请手动重试') return 'recovery-timeout';
   if (status === '失败：已接收数据与原文件不一致，请手动重试') return 'resume-prefix-mismatch';
   if (status === '失败：续传确认无效，请重新配对') return 'resume-invalid-confirmation';
@@ -5302,8 +5321,9 @@ function renderRoomFiles() {
           ['正在验证已接收的数据','正在从断点继续接收'].includes(job.status));
       const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;
       const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);
-      let statusText = uiText(status);
-      if (ordinaryFailed && !job.url && !retryAvailable) {
+      const sourceUnconfirmed = job.status === '失败：暂时无法确认是原发送设备。请确认来源后重新接收。';
+      let statusText = uiText(sourceUnconfirmed ? status.slice(3) : status);
+      if (ordinaryFailed && !sourceUnconfirmed && !job.url && !retryAvailable) {
         if (retryGate === 'offline') statusText = tr('发送设备已离线，重新连接后可再次接收',
           'Sending device offline. Reconnect to receive again.');
         else if (retryGate === 'pair-again') statusText = tr('上次传输未确认结束，请重新配对',

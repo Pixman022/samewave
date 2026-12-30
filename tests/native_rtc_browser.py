@@ -331,6 +331,22 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+// A controlled local session-loss test: only this sender's own membership
+// is forgotten. The real local service allocates a fresh member normally;
+// browser-owned File handles, production catalog and RTC stay unmodified.
+let priorLocalMembership=null;
+window.__rtcLoseOwnSession=()=>{
+  priorLocalMembership=state.id;
+  state.token='';
+  forgetRoom();
+  state.ws.close();
+};
+window.__rtcNewLocalMembership=()=>!!priorLocalMembership && !!state.id &&
+  state.id!==priorLocalMembership && state.lastRoomEntry==='joined' &&
+  state.ws?.readyState===WebSocket.OPEN;
+window.__rtcOriginalReceiveRetained=()=>!!pinned && state.jobs.includes(pinned.job) &&
+  pinned.job.peerId===pinned.peer.id && !pinned.job.recovering &&
+  !pinned.job.url && pinned.job.received===0 && !pinned.job.chunks.length;
 window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
 window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
 // Observe only these synthetic fixtures from within the app module scope.
@@ -585,7 +601,17 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "23e0a2ad19fa349efc005b7601974e5db9b525cd"
+CURRENT_APP_BLOB = "35c69590965d64816c2181eb64472b21fd3b32a9"
+CATALOG_APP_BLOB = "23e0a2ad19fa349efc005b7601974e5db9b525cd"
+SOURCE_CONFIRM_REVERT = (
+    ('  "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",\n  "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",\n  "暂时无法确认是原发送设备。请确认来源后重新接收。": "The original sender could not be verified. Confirm the source and receive again.",\n  "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",\n  "原下载数据不可用": "Previous download data unavailable",\n', '  "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",\n  "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",\n  "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",\n  "原下载数据不可用": "Previous download data unavailable",\n'),
+    ("  for (const job of state.jobs) {\n    const trace = receiveRecoveryEvidence.get(job);\n    if (!trace || job.peerId !== offer.peerId ||\n        (!job.recovering && trace.terminal?.reason !== 'recovery-timeout')) continue;\n    if (job.offerId !== offer.offerId) {\n      if (job.peerId === offer.peerId && job.recovering) noteRecoveryBlocked(job, 'different-offer');\n", "  for (const job of state.jobs) {\n    const trace = receiveRecoveryEvidence.get(job);\n    if (!trace || (!job.recovering && trace.terminal?.reason !== 'recovery-timeout')) continue;\n    if (job.offerId !== offer.offerId) {\n      if (job.peerId === offer.peerId && job.recovering) noteRecoveryBlocked(job, 'different-offer');\n"),
+    ('  const peer = state.peers.get(offer.peerId);\n  if (!peerTransferReady(peer) || peer.receiveDrain) return;\n  let restored = 0, expired = 0, sourceChanged = 0;\n  for (const job of state.jobs) {\n    if (!job.recovering || job.cancelled || job.url ||\n', '  const peer = state.peers.get(offer.peerId);\n  if (!peerTransferReady(peer) || peer.receiveDrain) return;\n  let restored = 0, expired = 0;\n  for (const job of state.jobs) {\n    if (!job.recovering || job.cancelled || job.url ||\n'),
+    ("      continue;\n    }\n    // A different member session requires a new explicit receive decision,\n    // even when a surviving sender page still has its original File handles.\n    // Do not rebind the old receipt or carry its prefix onto a new source.\n    if (job.peerId !== offer.peerId) {\n      clearTimeout(job.handoffRetryTimer);\n      job.handoffRetryTimer = null;\n      job.recovering = false;\n      job.peerRecoveryUntil = null;\n      discardReceivePrefix(job);\n      job.received = 0;\n      job.status = '失败：暂时无法确认是原发送设备。请确认来源后重新接收。';\n      const old = originalRetryFile(job);\n      if (old) old.status = 'failed';\n      noteRecoveryTerminal(job);\n      sourceChanged += 1;\n      continue;\n    }\n    // A foregrounded browser can dispatch catalog replay before a delayed\n    // recovery timer. Do not auto-request after the original wait expired.\n", '      continue;\n    }\n    job.peerId = offer.peerId;\n    // A foregrounded browser can dispatch catalog replay before a delayed\n    // recovery timer. Do not auto-request after the original wait expired.\n'),
+    ('    renderRoomFiles();\n    startNext();\n  } else if (expired || sourceChanged) renderRoomFiles();\n}\nfunction acceptFile(offer, file) {\n', '    renderRoomFiles();\n    startNext();\n  } else if (expired) renderRoomFiles();\n}\nfunction acceptFile(offer, file) {\n'),
+    ("    '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';\n  if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';\n  if (status === '失败：暂时无法确认是原发送设备。请确认来源后重新接收。') return 'source-unconfirmed';\n  if (status === '失败：连接恢复超时，请手动重试') return 'recovery-timeout';\n  if (status === '失败：已接收数据与原文件不一致，请手动重试') return 'resume-prefix-mismatch';\n", "    '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';\n  if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';\n  if (status === '失败：连接恢复超时，请手动重试') return 'recovery-timeout';\n  if (status === '失败：已接收数据与原文件不一致，请手动重试') return 'resume-prefix-mismatch';\n"),
+    ("      const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;\n      const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);\n      const sourceUnconfirmed = job.status === '失败：暂时无法确认是原发送设备。请确认来源后重新接收。';\n      let statusText = uiText(sourceUnconfirmed ? status.slice(3) : status);\n      if (ordinaryFailed && !sourceUnconfirmed && !job.url && !retryAvailable) {\n        if (retryGate === 'offline') statusText = tr('发送设备已离线，重新连接后可再次接收',\n          'Sending device offline. Reconnect to receive again.');\n", "      const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;\n      const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);\n      let statusText = uiText(status);\n      if (ordinaryFailed && !job.url && !retryAvailable) {\n        if (retryGate === 'offline') statusText = tr('发送设备已离线，重新连接后可再次接收',\n          'Sending device offline. Reconnect to receive again.');\n"),
+)
 UI_CANDIDATE_APP_BLOB = "23d6e65f1e9365d43eced69bcad6adfd7f572ae5"
 CATALOG_CANDIDATE_REVERT = (
     ("  releaseRoomTab(false);\n  for (const peer of state.peers.values()) {\n    peer.pendingWithdrawals = [];\n    peer.disclosedOffers?.clear();\n    clearTimeout(peer.connectTimer);", "  releaseRoomTab(false);\n  for (const peer of state.peers.values()) {\n    clearTimeout(peer.connectTimer);"),
@@ -709,6 +735,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, previous in SOURCE_CONFIRM_REVERT:
+        assert source.count(candidate) == 1, "source confirmation reverse hunk not unique"
+        source = source.replace(candidate, previous)
+    assert app_blob_sha(source) == CATALOG_APP_BLOB, "source confirmation reverse did not restore exact catalog baseline"
     for candidate, previous in CATALOG_CANDIDATE_REVERT:
         assert source.count(candidate) == 1, "catalog candidate reverse hunk not unique"
         source = source.replace(candidate, previous)
@@ -1395,6 +1425,79 @@ def withdrawal_replacement_attempt(a, b):
 
 
 
+def source_confirmation_attempt(a, b):
+    prefix = 256 * 1024
+    fixtures = [("source-prior.bin", b"already verified copy"),
+                ("source-active.bin", b"A" * (3 * prefix + 17)),
+                ("source-queued.bin", b"queued source content")]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    a.locator("#send-files").set_input_files([
+        {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+        for name, data in fixtures])
+    rows = b.locator("#incoming-requests .file-row")
+    prior = rows.filter(has_text=names[0])
+    prior.get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    verify_ordinary_download(b, prior, *fixtures[0])
+    b.evaluate("name => window.__rtcRememberReceipt(name)", names[0])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    b.get_by_role("button", name="接收全部 (2)", exact=True).click(timeout=8000)
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
+    b.wait_for_function("""() => {
+        const e=window.__rtcReceiveEvidence();
+        return e.receiving && e.received===256*1024 && e.native && e.verified;
+    }""", timeout=8000)
+    b.evaluate("window.__rtcPinReceive()")
+    try:
+        a.evaluate("window.__rtcLoseOwnSession()")
+        a.wait_for_function("() => window.__rtcNewLocalMembership()", timeout=15000)
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    for page in (a,b):
+        page.wait_for_function("""() => {
+            const peers=window.__rtcEvidence().peers;
+            return peers.length===1 && peers[0].native && peers[0].verified &&
+                peers[0].ready && peers[0].remoteReady;
+        }""", timeout=45000)
+    # Each old record stays in its own offline group; the fresh session has
+    # ordinary selectable rows. The prior verified copy remains downloadable.
+    groups = b.locator("#incoming-requests .request")
+    old_group = groups.filter(has=b.get_by_text("已离线设备", exact=True))
+    new_group = groups.filter(has_not=b.get_by_text("已离线设备", exact=True))
+    notice = "暂时无法确认是原发送设备。请确认来源后重新接收。"
+    old_group.get_by_text(notice, exact=False).first.wait_for(timeout=8000)
+    assert old_group.get_by_text(notice, exact=False).count()==2
+    assert b.evaluate("window.__rtcOriginalReceiveRetained()")
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    outcomes = b.evaluate("names=>window.__rtcBatchOutcomes(names)", names)
+    assert [o["phase"] for o in outcomes]==["verified","failed","failed"], outcomes
+    assert [o["failure"] for o in outcomes]==[None,"source-unconfirmed","source-unconfirmed"], outcomes
+    assert a.evaluate("window.__rtcBatchRequests()")==[[1,0],[2,0]]
+    assert not b.evaluate("names=>window.__rtcQueueEvidence(names).active", names)
+    # Check the actual related-row text in English and Chinese, then use the
+    # existing explicit Receive controls. No extra prompt affects normal use.
+    b.locator("#room-language").click()
+    english_old = groups.filter(has=b.get_by_text("Offline device", exact=True))
+    assert english_old.get_by_text(
+        "The original sender could not be verified. Confirm the source and receive again.",
+        exact=False).count()==2
+    b.locator("#room-language").click()
+    for name, payload in fixtures[1:]:
+        row = new_group.locator(".file-row").filter(has_text=name)
+        row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
+        verify_ordinary_download(b, row, name, payload)
+    assert a.evaluate("window.__rtcEndBatch()")==[[1,0],[2,0],[2,0],[3,0]]
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    verify_ordinary_download(b, old_group.locator(".file-row").filter(has_text=names[0]), *fixtures[0])
+    print("ORDINARY_SOURCE_CONFIRMATION",json.dumps({
+        "scope":"same-host native Chromium normal entry; controlled own-session loss",
+        "newMemberAllocatedByServer":True,"automaticNewSourceRequests":0,
+        "originalReceiveRecordsRetained":True,"verifiedPriorReceiptRetained":True,
+        "localizedRelatedRowNotice":True,"explicitFreshReceivesFromZero":2,
+        "downloadsByteAndSha256Verified":3}),flush=True)
+    return "passed"
+
+
 def mixed_ordinary_attempt(a, b):
     # Both pages open the *same* ordinary local signalling origin. Only A
     # serves the pinned older app blob, representing an already-open old tab.
@@ -1402,7 +1505,7 @@ def mixed_ordinary_attempt(a, b):
     assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
     print("MIXED_ORDINARY_RELEASES", json.dumps({
           "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
-          "updatedRelease":"catalog-withdrawal-candidate", "formalAppBlob":FORMAL_APP_BLOB,
+          "updatedRelease":"source-confirmation-candidate", "formalAppBlob":FORMAL_APP_BLOB,
           "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
           "scope":"same-host-native-chromium-normal-entry"}), flush=True)
     assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"
@@ -1867,7 +1970,7 @@ def app_attempt(browser, *, midpath=None):
             page.on("pageerror", lambda err: errors.append(str(err)))
             page.goto(BASE + ("/" if midpath in (unanswered_drain_attempt, interrupted_batch_attempt,
                                                    cancellation_retry_attempt, withdrawal_queue_attempt,
-                                                    withdrawal_replacement_attempt, mixed_ordinary_attempt) else "/?qa=1"))
+                                                    withdrawal_replacement_attempt, mixed_ordinary_attempt, source_confirmation_attempt) else "/?qa=1"))
             page.wait_for_function("typeof window.__rtcEvidence === 'function'")
             pages.append(page)
         a, b = pages
@@ -1950,6 +2053,12 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_SOURCE_CONFIRMATION_ONLY"):
+        result = app_attempt(browser, midpath=source_confirmation_attempt)
+        print("ORDINARY_SOURCE_CONFIRMATION_RESULT", result, flush=True)
+        browser.close()
+        assert result == "passed", "source confirmation acceptance requires a verified native channel"
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_LOCAL_SHIELD_ONLY"):
         shield_attempt(browser)
         browser.close()
@@ -2034,4 +2143,7 @@ with sync_playwright() as p:
     mixed_result = app_attempt(browser, midpath=mixed_ordinary_attempt)
     print("MIXED_ORDINARY_RTC_RESULT", mixed_result, flush=True)
     assert mixed_result == "passed", "mixed-release acceptance requires a verified native channel"
+    source_result = app_attempt(browser, midpath=source_confirmation_attempt)
+    print("ORDINARY_SOURCE_CONFIRMATION_RESULT", source_result, flush=True)
+    assert source_result == "passed", "source confirmation acceptance requires a verified native channel"
     browser.close()

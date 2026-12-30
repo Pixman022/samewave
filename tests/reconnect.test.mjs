@@ -4656,23 +4656,23 @@ test('receiver tab takeover restarts active and queued files only when original 
   assert.equal(t.state.active,null);
   assert.equal(t.state.queue.length,0);
   assert.equal(t.FakeWebSocket.sockets.length,1,'only one new transport owner');
-  t.run("window.sent=[]; state.peers.set('sender-new',{id:'sender-new',name:'Phone',ready:true,reason:'文件直连就绪',channel:{readyState:'open',send(message){window.sent.push(JSON.parse(message))}},pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})");
-  await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-wrong',files:[{id:'f1',name:'first.bin',size:9}]}))");
+  t.run("window.sent=[]; state.peers.set('old-sender',{id:'old-sender',name:'Phone',ready:true,reason:'文件直连就绪',channel:{readyState:'open',send(message){window.sent.push(JSON.parse(message))}},pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})");
+  await t.run("receiveChannel(state.peers.get('old-sender'),JSON.stringify({kind:'file-list',offerId:'offer-wrong',files:[{id:'f1',name:'first.bin',size:9}]}))");
   assert.equal(t.state.jobs[0].recovering,true,'different offer never restarts the download');
   assert.equal(t.run('window.sent.length'),0);
-  await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'f1',name:'first.bin',size:9}]}))");
+  await t.run("receiveChannel(state.peers.get('old-sender'),JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'f1',name:'first.bin',size:9}]}))");
   assert.equal(t.state.jobs[0].recovering,false);
-  assert.equal(t.state.jobs[0].peerId,'sender-new');
+  assert.equal(t.state.jobs[0].peerId,'old-sender');
   assert.equal(t.state.jobs[0].status,'等待发送端');
   assert.equal(t.state.jobs[0].received,0);
   assert.equal(t.run('window.sent.filter(x=>x.kind==="request-file").length'),1);
-  await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-b',files:[{id:'f2',name:'second.bin',size:3}]}))");
-  await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-c',files:[{id:'f3',name:'cancelled.bin',size:4}]}))");
+  await t.run("receiveChannel(state.peers.get('old-sender'),JSON.stringify({kind:'file-list',offerId:'offer-b',files:[{id:'f2',name:'second.bin',size:3}]}))");
+  await t.run("receiveChannel(state.peers.get('old-sender'),JSON.stringify({kind:'file-list',offerId:'offer-c',files:[{id:'f3',name:'cancelled.bin',size:4}]}))");
   assert.equal(t.state.jobs[1].recovering,false);
   assert.equal(t.state.jobs[1].status,'排队中','second file remains in sequential queue');
   assert.equal(t.state.queue.length,1);
   assert.equal(t.state.jobs[2].status,'已取消');
-  await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'f1',name:'first.bin',size:9}]}))");
+  await t.run("receiveChannel(state.peers.get('old-sender'),JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'f1',name:'first.bin',size:9}]}))");
   assert.equal(t.run('window.sent.filter(x=>x.kind==="request-file").length'),1,
     'a duplicate catalog never triggers a second download');
 });
@@ -4721,7 +4721,7 @@ test('T03: first handoff auto-receive hits a still-busy sender, then succeeds wi
   // The previous transfer's sender task may still be unwinding when the
   // replacement receiver's freshly verified DataChannel requests this file.
   t.a.sending.set('recover-file',{cancelled:false});
-  t.receiver.state.jobs.push({peerId:'old-sender',offerId:'recover-offer',
+  t.receiver.state.jobs.push({peerId:'sender',offerId:'recover-offer',
     fileId:'recover-file',name:'recover.bin',size:bytes.size,received:5,
     chunks:[],status:'等待连接恢复后重新接收',cancelled:false,recovering:true,url:null});
   t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
@@ -4749,7 +4749,7 @@ test('T03: auto-retries are bounded and Cancel while waiting prevents the next r
   t.sender.state.ownOffers.push({offerId:'recover-offer',
     files:[{id:'recover-file',name:'recover.bin',size:bytes.size}]});
   t.a.sending.set('recover-file',{cancelled:false});
-  t.receiver.state.jobs.push({peerId:'old-sender',offerId:'recover-offer',
+  t.receiver.state.jobs.push({peerId:'sender',offerId:'recover-offer',
     fileId:'recover-file',name:'recover.bin',size:bytes.size,received:1,
     chunks:[],status:'等待连接恢复后重新接收',cancelled:false,recovering:true,url:null});
   t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
@@ -4795,7 +4795,7 @@ test('T03: normal downloads and unsafe-route errors never auto-retry', async () 
 });
 
 
-test('T03: keepalive timeout preserves active and queued receive intents for verified catalog replay', async () => {
+test('T03: a different member session requires fresh receive intent after keepalive recovery', async () => {
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
   await join(t,t.FakeWebSocket.sockets[0]);
@@ -4843,12 +4843,36 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
     pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})`);
   await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'file-a',name:'first.bin',size:8}]}))");
   assert.equal(active.recovering,false);
-  assert.equal(active.peerId,'sender-new');
-  assert.equal(active.status,'等待发送端');
-  assert.equal(t.run("window.sentOnRecoveredChannel.filter(m=>m.kind==='request-file').length"),1);
+  assert.equal(active.peerId,'sender-old','original receipt keeps its source identity');
+  assert.equal(active.status,'失败：暂时无法确认是原发送设备。请确认来源后重新接收。');
+  assert.equal(active.handoffRetryTimer,null);
+  assert.equal(active.received,0);
+  assert.equal(active.chunks.length,0);
+  assert.equal(t.run("window.sentOnRecoveredChannel.filter(m=>m.kind==='request-file').length"),0);
   await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-b',files:[{id:'file-b',name:'second.bin',size:4}]}))");
   assert.equal(queued.recovering,false);
-  assert.equal(queued.status,'排队中');
+  assert.equal(queued.peerId,'sender-old');
+  assert.equal(queued.status,active.status);
+  assert.equal(queued.handoffRetryTimer,null);
+  assert.equal(t.state.queue.length,0);
+  assert.equal(t.state.active,null);
+  assert.equal(done.url,'blob:already-verified');
+  assert.equal(canceled.status,'已取消');
+  assert.equal(t.run("state.offers.get('sender-new:offer-a').files[0].status"),'pending');
+  assert.equal(t.run("state.offers.get('sender-new:offer-b').files[0].status"),'pending');
+  assert.equal(t.run("window.sentOnRecoveredChannel.filter(m=>m.kind==='request-file').length"),0);
+  assert.equal(t.run("receiveFailureCode(state.jobs[0])"),'source-unconfirmed');
+  assert.equal(t.run("recoveryEvidenceSnapshot(state.jobs[0]).terminal.reason"),'source-unconfirmed');
+  assert.equal(t.run("homeEnglish=true;uiText(state.jobs[0].status)"),
+    'Failed: The original sender could not be verified. Confirm the source and receive again.');
+  // Explicit selection of the newly visible source creates a new request
+  // from zero. It never changes or reuses the original receive record.
+  t.run("acceptFile(state.offers.get('sender-new:offer-a'),state.offers.get('sender-new:offer-a').files[0])");
+  assert.notEqual(t.state.active,active);
+  assert.equal(t.state.active.peerId,'sender-new');
+  assert.equal(t.state.active.received,0);
+  assert.equal(t.state.active.status,'等待发送端');
+  t.run("acceptFile(state.offers.get('sender-new:offer-b'),state.offers.get('sender-new:offer-b').files[0])");
   assert.equal(t.state.queue.length,1);
   assert.equal(t.run("window.sentOnRecoveredChannel.filter(m=>m.kind==='request-file').length"),1,
     'queued request must not start until active transfer finishes');
