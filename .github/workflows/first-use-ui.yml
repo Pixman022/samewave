@@ -1,0 +1,46 @@
+name: First-use UI observation (isolated)
+on:
+  push:
+    branches: ["qa/samewave-first-use-ui"]
+jobs:
+  first-use-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install browser harness
+        run: |
+          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Two independent local sites and actual normal-entry UI observations
+        run: |
+          PORT=8765 python server.py > "$RUNNER_TEMP/samewave-ui-primary.log" 2>&1 &
+          primary=$!
+          PORT=8766 python server.py > "$RUNNER_TEMP/samewave-ui-alternate.log" 2>&1 &
+          alternate=$!
+          trap 'kill "$primary" "$alternate" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import time
+          from urllib.request import urlopen
+          for port in (8765,8766):
+              for _ in range(40):
+                  try:
+                      with urlopen(f'http://127.0.0.1:{port}/health', timeout=1) as response:
+                          assert response.status == 200
+                      break
+                  except Exception:
+                      time.sleep(0.3)
+              else:
+                  raise SystemExit('test server not healthy')
+          PY
+          LAN_ROOM_TEST_URL=http://127.0.0.1:8765 LAN_ROOM_OTHER_TEST_URL=http://127.0.0.1:8766 python -u tests/first_use_ui_browser.py
+      - name: Upload synthetic screenshots and observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-use-ui-observations
+          path: artifacts/first-use-ui/
+          if-no-files-found: ignore
