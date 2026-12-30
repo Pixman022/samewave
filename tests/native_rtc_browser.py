@@ -268,7 +268,9 @@ window.__rtcArmAckFault=()=>{
   heldAck=null; pinned=null;
   fault={phase:'armed',baseline:diagnosticsSnapshot().signalKeepalive};
 };
+let sourceConfirmationRateLimited=false;
 handleServer=async msg=>{
+  if (msg.type==='error' && msg.message==='房间操作过于频繁') sourceConfirmationRateLimited=true;
   if (msg.type==='keepalive-ack' && fault?.phase==='armed' &&
       msg.seq===signalKeepalivePending && signalKeepaliveRetry===null) {
     heldAck=msg.seq;
@@ -337,6 +339,7 @@ window.__rtcCloseSignal=()=>state.ws.close();
 let priorLocalMembership=null;
 window.__rtcLoseOwnSession=()=>{
   priorLocalMembership=state.id;
+  sourceConfirmationRateLimited=false;
   state.token='';
   forgetRoom();
   state.ws.close();
@@ -344,6 +347,12 @@ window.__rtcLoseOwnSession=()=>{
 window.__rtcNewLocalMembership=()=>!!priorLocalMembership && !!state.id &&
   state.id!==priorLocalMembership && state.lastRoomEntry==='joined' &&
   state.ws?.readyState===WebSocket.OPEN;
+window.__rtcOwnSessionProgress=()=>({
+  signal:state.ws?.readyState===WebSocket.OPEN,
+  entry:state.lastRoomEntry,
+  changed:!!priorLocalMembership && !!state.id && state.id!==priorLocalMembership,
+  rateLimited:sourceConfirmationRateLimited,signalErrors:state.signalErrors
+});
 window.__rtcOriginalReceiveRetained=()=>!!pinned && state.jobs.includes(pinned.job) &&
   pinned.job.peerId===pinned.peer.id && !pinned.job.recovering &&
   !pinned.job.url && pinned.job.received===0 && !pinned.job.chunks.length;
@@ -1450,7 +1459,12 @@ def source_confirmation_attempt(a, b):
     b.evaluate("window.__rtcPinReceive()")
     try:
         a.evaluate("window.__rtcLoseOwnSession()")
-        a.wait_for_function("() => window.__rtcNewLocalMembership()", timeout=15000)
+        try:
+            a.wait_for_function("() => window.__rtcNewLocalMembership()", timeout=15000)
+        except PlaywrightTimeout:
+            print("SOURCE_CONFIRMATION_JOIN_TIMEOUT",json.dumps(
+                a.evaluate("window.__rtcOwnSessionProgress()")),flush=True)
+            raise
     finally:
         a.evaluate("window.__rtcReleaseSource()")
     for page in (a,b):
@@ -2124,6 +2138,12 @@ with sync_playwright() as p:
     print("NATIVE_RTC_BASELINE", json.dumps(result))
     print("PASS: native Chromium RTCDataChannel transfers actual framed bytes to verified OPFS file")
     context.close()
+    # This case adds a fresh member after two initial entries. Run it before
+    # the late rapid recovery/mixed-version cases consume the local service's
+    # rolling 15-enter budget. Do not relax application/server limits.
+    source_result = app_attempt(browser, midpath=source_confirmation_attempt)
+    print("ORDINARY_SOURCE_CONFIRMATION_RESULT", source_result, flush=True)
+    assert source_result == "passed", "source confirmation acceptance requires a verified native channel"
     print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
     print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
     print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
@@ -2143,7 +2163,4 @@ with sync_playwright() as p:
     mixed_result = app_attempt(browser, midpath=mixed_ordinary_attempt)
     print("MIXED_ORDINARY_RTC_RESULT", mixed_result, flush=True)
     assert mixed_result == "passed", "mixed-release acceptance requires a verified native channel"
-    source_result = app_attempt(browser, midpath=source_confirmation_attempt)
-    print("ORDINARY_SOURCE_CONFIRMATION_RESULT", source_result, flush=True)
-    assert source_result == "passed", "source confirmation acceptance requires a verified native channel"
     browser.close()
