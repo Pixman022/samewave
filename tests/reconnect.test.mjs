@@ -6943,3 +6943,143 @@ test('local shield disables delegation to an old transport owner and restores it
   assert.equal(t.run("window.mirrorCommands[0].action.kind"),'shield');
   assert.equal(t.run("window.mirrorCommands[0].action.ownerTabId"),'updated-owner');
 });
+
+for (const loss of ['receiver','sender','both-sender-first','both-receiver-first']) {
+  test('RTC catalog withdrawal: '+loss+' readiness loss removes partial and whole stale offers', async () => {
+    const t=await linkedFilePeers();
+    for (const peer of [t.a,t.b]) {
+      peer.localReadySent=true;peer.readyAt=Date.now();peer.channel.ordered=true;
+    }
+    const senderPeer=t.a, receiverPeer=t.b;
+    const partial=new Blob(['withdraw partial']), keep=new Blob(['kept file']), whole=new Blob(['withdraw whole']);
+    for (const [id,items] of [['partial',[['remove',partial],['keep',keep]]],['whole',[['gone',whole]]]]) {
+      t.sender.state.outbound.set(id,new Map(items));
+      t.sender.state.ownOffers.push({offerId:id,files:items.map(([fileId,blob])=>({id:fileId,name:fileId+'.txt',size:blob.size}))});
+    }
+    t.receiver.run('requestSharedOffers(state.peers.get("sender"))');
+    await flushUntil(()=>t.a.catalogReplayDone && t.receiver.state.offers.size===2);
+    const saved={peerId:'sender',offerId:'earlier',fileId:'prior',name:'prior.txt',size:5,
+      status:'校验通过，点击保存',received:5,url:'blob:prior',blob:new Blob(['prior']),cancelled:false};
+    t.receiver.state.jobs.push(saved);
+    await t.receiver.run('createPeer("third","Third",true,"third-generation",1)');
+    const third=t.receiver.state.peers.get('third');
+    third.ready=true;third.verified=true;third.channel.readyState='open';third.channel.ordered=true;
+    const thirdMessages=[];third.channel.send=data=>thirdMessages.push(data);
+    const other={peerId:'third',offerId:'third-offer',files:[{id:'other',name:'other.txt',size:1,status:'pending'}]};
+    t.receiver.state.offers.set('third:third-offer',other);
+    const lose=peer=>{peer.pc.connectionState='disconnected';peer.pc.onconnectionstatechange();assert.equal(peer.ready,false);};
+    const restore=peer=>{peer.pc.connectionState='connected';peer.pc.onconnectionstatechange();};
+    const senderLost=loss!=='receiver', receiverLost=loss!=='sender';
+    if (senderLost) lose(t.a);
+    if (receiverLost) lose(t.b);
+    assert.equal(t.receiver.state.active,null);
+    assert.equal(t.receiver.state.queue.length,0);
+    t.sender.run('withdrawSharedFile("partial","remove");withdrawSharedFile("whole","gone")');
+    // Let any actual channel controls arrive while readiness is still lost.
+    await new Promise(resolve=>setImmediate(resolve));
+    await new Promise(resolve=>setImmediate(resolve));
+    const before=messagesOf(t.senderMessages,'file-list').length;
+    if (loss==='both-receiver-first') {
+      restore(t.b);await flushUntil(()=>t.b.ready);
+      // Let the refresh request reach the still unready sender.
+      await new Promise(resolve=>setImmediate(resolve));
+      restore(t.a);
+    } else {
+      if (senderLost) {restore(t.a);await flushUntil(()=>t.a.ready);}
+      if (receiverLost) restore(t.b);
+    }
+    await flushUntil(()=>t.a.ready && t.b.ready && messagesOf(t.senderMessages,'file-list').length>before);
+    // Wait for ordered controller delivery; no arbitrary timer/reconnect.
+    await new Promise(resolve=>setImmediate(resolve));
+    await new Promise(resolve=>setImmediate(resolve));
+    const files=t.receiver.state.offers.get('sender:partial')?.files;
+    assert.deepEqual(Array.from(files||[],file=>file.id),['keep'],'partial withdrawal must disappear after recovery');
+    assert.equal(t.receiver.state.offers.has('sender:whole'),false,'whole withdrawn offer must disappear');
+    assert.equal(t.receiver.state.offers.get('third:third-offer'),other,'other peer catalog must be untouched');
+    assert.equal(t.receiver.state.jobs.length,1,'catalog refresh must not auto-create receive jobs');
+    assert.equal(saved.url,'blob:prior');assert.equal(await saved.blob.text(),'prior');
+    assert.equal(thirdMessages.length,0);
+    assert.equal(t.a,senderPeer);assert.equal(t.b,receiverPeer);
+    assert.equal(t.sender.state.peers.get('receiver'),senderPeer);assert.equal(t.receiver.state.peers.get('sender'),receiverPeer);
+    assert.equal(t.receiver.state.active,null);
+    assert.equal(t.receiver.state.queue.length,0);
+    if (senderLost) {
+      const controls=t.senderMessages.filter(message=>typeof message==='string').map(JSON.parse);
+      const changes=controls.filter(m=>m.kind==='file-withdraw');
+      assert.deepEqual(changes.map(m=>m.fileId),['remove','gone'],'deferred withdrawals replay once in order');
+      const firstReplay=controls.findIndex((m,i)=>m.kind==='file-list'&&m.offerId==='partial'&&i>controls.findIndex(x=>x.kind==='file-withdraw'));
+      assert.ok(firstReplay>controls.findLastIndex(x=>x.kind==='file-withdraw'),'withdrawals precede catalog replay');
+    }
+    t.receiver.run('acceptFile(state.offers.get("sender:partial"),state.offers.get("sender:partial").files[0])');
+    await flushUntil(()=>t.receiver.state.jobs[1]?.url);
+    assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(keep));
+    assert.equal(saved.url,'blob:prior');
+  });
+}
+
+test('RTC catalog withdrawal: failed ordered retry retains only disclosed tombstones until next sync and clears on replacement', async () => {
+  const t=await linkedFilePeers();
+  const a=t.a;
+  a.localReadySent=true;a.readyAt=Date.now();a.channel.ordered=true;
+  const sources=[['old',['a','b']],['hidden',['hidden']]];
+  function addOffer(id,ids) {
+    t.sender.state.outbound.set(id,new Map(ids.map(file=>[file,new Blob([file])] )));
+    t.sender.state.ownOffers.push({offerId:id,files:ids.map(file=>({id:file,name:file+'.txt',size:file.length}))});
+  }
+  addOffer(...sources[0]);
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:old'));
+  a.pc.connectionState='disconnected';a.pc.onconnectionstatechange();
+  addOffer(...sources[1]);
+  t.sender.run('withdrawSharedFile("old","a");withdrawSharedFile("hidden","hidden")');
+  const realSend=a.channel.send, attempts=[];
+  let reject=true;
+  a.channel.send=data=>{
+    const msg=JSON.parse(data);attempts.push(msg);
+    if(reject&&msg.kind==='file-withdraw')throw Error('mock unavailable control');
+    realSend(data);
+  };
+  a.pc.connectionState='connected';a.pc.onconnectionstatechange();
+  await flushUntil(()=>a.ready);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(attempts.filter(m=>m.kind==='file-withdraw').length,1);
+  assert.equal(attempts.filter(m=>m.kind==='file-list').length,0,'do not replay catalog past unsent withdrawal');
+  reject=false;
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.get('sender:old')?.files.length===1);
+  assert.deepEqual(attempts.filter(m=>m.kind==='file-withdraw').map(m=>m.fileId),['a','a']);
+  assert.equal(attempts.some(m=>m.fileId==='hidden'||m.offerId==='hidden'),false);
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  assert.equal(attempts.filter(m=>m.kind==='file-withdraw').length,2,'no retry once sent');
+  a.pc.connectionState='disconnected';a.pc.onconnectionstatechange();
+  t.sender.run('withdrawSharedFile("old","b")');
+  t.sender.run('dropPeer("receiver","receiver-generation")');
+  await t.sender.run('createPeer("receiver","Phone",true,"new-generation",3)');
+  const next=t.sender.state.peers.get('receiver');next.ready=true;next.verified=true;next.channel.readyState='open';
+  const nextSent=[];next.channel.send=data=>nextSent.push(JSON.parse(data));
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  assert.equal(nextSent.length,0,'obsolete peer tombstones never cross a replacement');
+});
+
+test('RTC catalog withdrawal: blocked peer gets only previously disclosed withdrawals after verified unshield', async () => {
+  const t=await linkedFilePeers();
+  const a=t.a;
+  t.sender.run('currentRoomExitRevision=readRoomExitRevision(state.code)');
+  a.channel.ordered=true;
+  const sent=[];a.channel.send=data=>sent.push(JSON.parse(data));
+  t.sender.state.ownOffers=[{offerId:'known',files:[{id:'a',name:'a.txt',size:1}] } ];
+  t.sender.state.outbound.set('known',new Map([['a',new Blob(['a'])]]));
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"));blockPeerFiles(state.peers.get("receiver"))');
+  assert.ok(t.sender.state.shielded.has('receiver'));
+  t.sender.state.ownOffers.push({offerId:'undisclosed',files:[{id:'b',name:'b.txt',size:1}]});
+  t.sender.state.outbound.set('undisclosed',new Map([['b',new Blob(['b'])]]));
+  t.sender.run('withdrawSharedFile("known","a");withdrawSharedFile("undisclosed","b");syncSharedOffers(state.peers.get("receiver"))');
+  assert.equal(sent.filter(m=>m.kind==='file-withdraw').length,0,'blocked peer receives no file metadata');
+  await t.sender.run('releasePeerShield(state.peers.get("receiver"))');
+  assert.ok(t.sender.state.shielded.has('receiver'));
+  const nonce=a.receiveDrain.nonce;
+  await t.sender.run('receiveChannel(state.peers.get("receiver"),JSON.stringify({kind:"file-drain-ack",nonce:'+JSON.stringify(nonce)+'}))');
+  assert.equal(t.sender.state.shielded.has('receiver'),false);
+  assert.deepEqual(sent.filter(m=>m.kind==='file-withdraw').map(m=>m.fileId),['a']);
+  assert.equal(sent.some(m=>m.fileId==='b'||m.offerId==='undisclosed'),false);
+});

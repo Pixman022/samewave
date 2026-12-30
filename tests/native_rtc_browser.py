@@ -184,6 +184,49 @@ sendPeer=(peer,control)=>{
 window.__rtcActualCancelAck=()=>actualCancelAck;
 window.__rtcActualWithdraw=()=>actualWithdraw;
 window.__rtcHeldReadFinished=()=>heldReadFinished;
+// Controlled local readiness latch only: preserve the actual native channel,
+// signaling socket and stats; production restore must freshly attest the path.
+let idleCatalogPin=null, idleCatalogWithdrawReceived=0;
+const originalCatalogReceive=receiveChannel;
+receiveChannel=(peer,data)=>{
+  if (peer===idleCatalogPin?.peer && typeof data==='string' && !peer.ready) {
+    try { if (JSON.parse(data).kind==='file-withdraw') idleCatalogWithdrawReceived++; }
+    catch { /* production validates the envelope */ }
+  }
+  return originalCatalogReceive(peer,data);
+};
+window.__rtcIdleCatalogPin=()=>{
+  const peer=[...state.peers.values()][0];
+  if (!peer?.ready || !peer.verified || !peer.remoteReady ||
+      !(peer.channel instanceof RTCDataChannel) || peer.channel.readyState!=='open' ||
+      state.active || state.queue.length || peer.sending.size)
+    throw Error('idle catalog fixture requires an idle verified native link');
+  idleCatalogPin={peer,channel:peer.channel,ws:state.ws};
+  idleCatalogWithdrawReceived=0;
+};
+window.__rtcIdleCatalogHold=()=>{
+  const peer=idleCatalogPin?.peer;
+  if (!peer?.ready || state.peers.get(peer.id)!==peer || peer.channel!==idleCatalogPin.channel)
+    throw Error('idle catalog fixture lost its verified channel');
+  peer.ready=false;
+  suspendReceivesForSignalRecovery(peer);
+  renderPeers();
+};
+window.__rtcIdleCatalogRestore=async()=>{
+  const peer=idleCatalogPin?.peer;
+  if (state.peers.get(peer?.id)!==peer || peer.channel!==idleCatalogPin.channel)
+    throw Error('idle catalog fixture must restore the original channel');
+  await restorePeerAfterTransientDisconnect(peer);
+};
+window.__rtcIdleCatalogEvidence=()=>{
+  const peer=idleCatalogPin?.peer;
+  return {sameSocket:idleCatalogPin?.ws===state.ws, samePeer:state.peers.get(peer?.id)===peer,
+    sameChannel:idleCatalogPin?.channel===peer?.channel, native:peer?.channel instanceof RTCDataChannel,
+    ready:!!peer?.ready, verified:!!peer?.verified, remoteReady:!!peer?.remoteReady,
+    route:peer?.routeInfo?.code, receivedWhileUnready:idleCatalogWithdrawReceived,
+    names:[...state.offers.values()].filter(o=>o.peerId===peer?.id).flatMap(o=>o.files.map(f=>f.name)),
+    jobs:state.jobs.length, idle:!state.active && !state.queue.length && !peer?.sending?.size};
+};
 window.__rtcSending=()=>[...state.peers.values()].flatMap(peer=>[...peer.sending.values()]
   .map(token=>({cancelled:token.cancelled,native:token.channel instanceof RTCDataChannel})));
 window.__rtcCaptureChannelCallback=()=>{
@@ -542,7 +585,19 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "23d6e65f1e9365d43eced69bcad6adfd7f572ae5"
+CURRENT_APP_BLOB = "23e0a2ad19fa349efc005b7601974e5db9b525cd"
+UI_CANDIDATE_APP_BLOB = "23d6e65f1e9365d43eced69bcad6adfd7f572ae5"
+CATALOG_CANDIDATE_REVERT = (
+    ("  releaseRoomTab(false);\n  for (const peer of state.peers.values()) {\n    peer.pendingWithdrawals = [];\n    peer.disclosedOffers?.clear();\n    clearTimeout(peer.connectTimer);", "  releaseRoomTab(false);\n  for (const peer of state.peers.values()) {\n    clearTimeout(peer.connectTimer);"),
+    ("  rememberClosedTransfer(peer, 'peer-removed');\n  peer.pendingWithdrawals = [];\n  peer.disclosedOffers?.clear();\n  if (qaArmed?.peerId === id) qaCancelPlan();", "  rememberClosedTransfer(peer, 'peer-removed');\n  if (qaArmed?.peerId === id) qaCancelPlan();"),
+    ("      rememberClosedTransfer(peer, 'signal-lost');\n      peer.pendingWithdrawals = [];\n      peer.disclosedOffers?.clear();\n      clearTimeout(peer.connectTimer);", "      rememberClosedTransfer(peer, 'signal-lost');\n      clearTimeout(peer.connectTimer);"),
+    ("      beginReceiveDrain(peer);", "      // There may be no queued receives yet; prevent new accepts against a\n      // stale catalogue while awaiting the same ordered barrier.\n      for (const [key, current] of state.offers) {\n        if (current.peerId === peerId) state.offers.delete(key);\n      }\n      beginReceiveDrain(peer);"),
+    ("    if (peer.disclosedOffers?.has(offerId)) {\n      // Never send identifiers from an undisclosed offer, including while\n      // shielded. Each withdrawn file contributes at most one pending notice.\n      (peer.pendingWithdrawals ??= []).push({ kind: 'file-withdraw', offerId, fileId });\n      if (!offer.files.length) {\n        peer.disclosedOffers.delete(offerId);\n        peer.syncedOffers.delete(offerId);\n      }\n      flushPendingWithdrawals(peer);\n    }", "    const control = { kind: 'file-withdraw', offerId, fileId };\n    if (peerShielded(peer) && peer.syncedOffers.has(offerId)) (peer.shieldedWithdrawals ??= []).push(control);\n    else sendPeer(peer, control);"),
+    ("      peer.syncedOffers.add(offer.offerId);\n      // The offer can only shrink; remember exposure across replay resets.\n      (peer.disclosedOffers ??= new Set()).add(offer.offerId);\n    }\n  }\n}\nfunction shareFiles", "      peer.syncedOffers.add(offer.offerId);\n    }\n  }\n}\nfunction shareFiles"),
+    ("// A paused/blocked link may miss withdrawals. Retry only when existing\n// readiness/sync events run, in order, before publishing any current catalog.\nfunction flushPendingWithdrawals(peer) {\n  if (!peerTransferReady(peer) || state.peers.get(peer.id) !== peer) return false;\n  const pending = peer.pendingWithdrawals;\n  for (let sent = 0; sent < (pending?.length || 0); sent += 1) {\n    if (!sendPeer(peer, pending[sent])) {\n      pending.splice(0, sent);\n      return false;\n    }\n  }\n  if (pending) pending.length = 0;\n  return true;\n}\n// File objects remain in the uploader's browser; the signalling server stores none.\n// Each verified peer gets the current room file catalog, including later joiners.\nfunction syncSharedOffers(peer) {\n  if (!flushPendingWithdrawals(peer)) return;", "// File objects remain in the uploader's browser; the signalling server stores none.\n// Each verified peer gets the current room file catalog, including later joiners.\nfunction syncSharedOffers(peer) {\n  if (!peerTransferReady(peer)) return;"),
+    ("  if (onlyPeer) {\n    // Catalog controls can be lost during a readiness lapse even with no\n    // receive jobs. Keep verified downloads/jobs, but require a fresh list.\n    let invalidated = false;\n    for (const [key, offer] of state.offers) {\n      if (offer.peerId === onlyPeer.id) {\n        state.offers.delete(key);\n        invalidated = true;\n      }\n    }\n    if (affected || (invalidated && !closing)) renderRoomFiles();\n    if (affected) queueMicrotask(startNext);\n  }", "  if (onlyPeer && affected) {\n    for (const [key, offer] of state.offers) {\n      if (offer.peerId === onlyPeer.id) state.offers.delete(key);\n    }\n    renderRoomFiles();\n    queueMicrotask(startNext);\n  }"),
+    ("  // syncSharedOffers replays pending disclosed withdrawals before the catalog.\n  peer.syncedOffers.clear();", "  // Only previously disclosed withdrawals, after restoring exchange.\n  for (const control of peer.shieldedWithdrawals || []) sendPeer(peer, control);\n  peer.shieldedWithdrawals = [];\n  peer.syncedOffers.clear();"),
+)
 FORMAL_APP_BLOB = "6f5c98dd213c71a3a79a634e1cd210a5b0415e7a"
 # This UI-only candidate is pinned separately. Restore exact formal 7afec588
 # first, then retain the previous withdrawal-fix compatibility regression.
@@ -654,6 +709,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, previous in CATALOG_CANDIDATE_REVERT:
+        assert source.count(candidate) == 1, "catalog candidate reverse hunk not unique"
+        source = source.replace(candidate, previous)
+    assert app_blob_sha(source) == UI_CANDIDATE_APP_BLOB, "catalog reverse did not restore exact UI baseline"
     for candidate, formal in UI_CANDIDATE_REVERT:
         assert source.count(candidate) == 1, "UI candidate reverse hunk not unique"
         source = source.replace(candidate, formal)
@@ -1187,8 +1246,66 @@ def withdrawal_queue_attempt(a, b, *, mixed_release=False):
               "drainAcks":1,"acceptedAcks":1,"oldReadHeldBeforeAck":True,
               "withdrawnNoRetry":True,"priorReceiptRetained":True,
               "downloadsByteAndSha256Verified":3,**path}), flush=True)
+    else:
+        idle_catalog_withdrawal_attempt(a,b)
     return "passed"
 
+
+
+def idle_catalog_withdrawal_attempt(a, b):
+    # No additional peers/joins or live network probing. Use the original
+    # native RTC path and simulate only one controller's readiness latch.
+    def row(name):
+        return b.locator("#incoming-requests .file-row").filter(has_text=name)
+    for side, paused in (("receiver", b), ("sender", a)):
+        fixtures = [(f"idle-{side}-partial.bin", b"withdraw partial"),
+                    (f"idle-{side}-keep.bin", b"valid kept copy"),
+                    (f"idle-{side}-whole.bin", b"withdraw entire offer")]
+        names = [name for name, _ in fixtures]
+        # Two ordinary offers, so one removal is partial and the other whole.
+        a.locator("#send-files").set_input_files([
+            {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+            for name, data in fixtures[:2]])
+        for name in names[:2]:
+            row(name).wait_for(timeout=8000)
+        name, data = fixtures[2]
+        a.locator("#send-files").set_input_files(
+            [{"name": name, "mimeType": "application/octet-stream", "buffer": data}])
+        row(name).wait_for(timeout=8000)
+        assert b.evaluate("window.__rtcReceiptRetained()")
+        for page in (a,b):
+            page.evaluate("window.__rtcIdleCatalogPin()")
+        prior_jobs=b.evaluate("window.__rtcIdleCatalogEvidence().jobs")
+        paused.evaluate("window.__rtcIdleCatalogHold()")
+        assert not paused.evaluate("window.__rtcIdleCatalogEvidence().ready")
+        for name in (names[0],names[2]):
+            a.locator("#sent-files .file-row").filter(has_text=name).get_by_role(
+                "button",name="撤回",exact=True).click()
+        if side=="receiver":
+            # Confirm the actual ordered notices arrived while the latch was
+            # closed, not merely after a scheduling delay on restoration.
+            b.wait_for_function("window.__rtcIdleCatalogEvidence().receivedWhileUnready===2",timeout=8000)
+        else:
+            assert all(row(name).count()==1 for name in (names[0],names[2]))
+        paused.evaluate("window.__rtcIdleCatalogRestore()")
+        for page in (a,b):
+            page.wait_for_function("window.__rtcIdleCatalogEvidence().ready",timeout=15000)
+            proof=page.evaluate("window.__rtcIdleCatalogEvidence()")
+            assert all(proof[k] for k in ("sameSocket","samePeer","sameChannel","native","verified","remoteReady")),proof
+        b.wait_for_function("""names=>{
+            const e=window.__rtcIdleCatalogEvidence();
+            return e.names.includes(names[1]) && !e.names.includes(names[0]) && !e.names.includes(names[2]);
+        }""",arg=names,timeout=8000)
+        assert row(names[0]).count()==row(names[2]).count()==0
+        assert b.evaluate("window.__rtcIdleCatalogEvidence().jobs")==prior_jobs
+        row(names[1]).get_by_role("button",name="接收",exact=True).click(timeout=8000)
+        verify_ordinary_download(b,row(names[1]),*fixtures[1])
+        assert b.evaluate("window.__rtcReceiptRetained()")
+        print("ORDINARY_IDLE_CATALOG_WITHDRAWAL",json.dumps({
+            "controlledReadinessLoss":side,"sameNativePeerAndChannel":True,
+            "partialAndWholeWithdrawn":True,"autoReceiveStarted":False,
+            "retainedPriorCopy":True,"keepDownloadByteAndSha256Verified":True,
+            "scope":"same-host native Chromium, readiness latch injection not natural LAN disconnect"}),flush=True)
 
 
 def withdrawal_replacement_attempt(a, b):
@@ -1285,7 +1402,7 @@ def mixed_ordinary_attempt(a, b):
     assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
     print("MIXED_ORDINARY_RELEASES", json.dumps({
           "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
-          "updatedRelease":"ui-focus-wait-copy-candidate", "formalAppBlob":FORMAL_APP_BLOB,
+          "updatedRelease":"catalog-withdrawal-candidate", "formalAppBlob":FORMAL_APP_BLOB,
           "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
           "scope":"same-host-native-chromium-normal-entry"}), flush=True)
     assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"

@@ -583,9 +583,7 @@ async function completeShieldRelease(peer) {
   if (!persistLocalShields(next)) { resetShieldRelease(peer); renderPeers(); shieldFailure(); return; }
   state.shielded = next;
   peer.shieldRelease = null;
-  // Only previously disclosed withdrawals, after restoring exchange.
-  for (const control of peer.shieldedWithdrawals || []) sendPeer(peer, control);
-  peer.shieldedWithdrawals = [];
+  // syncSharedOffers replays pending disclosed withdrawals before the catalog.
   peer.syncedOffers.clear();
   syncSharedOffers(peer);
   requestSharedOffers(peer, true);
@@ -1679,6 +1677,8 @@ function connect(action) {
     state.peers.clear();
     for (const peer of oldPeers) {
       rememberClosedTransfer(peer, 'signal-lost');
+      peer.pendingWithdrawals = [];
+      peer.disclosedOffers?.clear();
       clearTimeout(peer.connectTimer);
       clearTimeout(peer.receiveDrain?.timer);
       peer.pc.close();
@@ -1857,6 +1857,8 @@ function dropPeer(id, generation, {render = true} = {}) {
   if (!peer || (generation && peer.generation !== generation)) return false;
   tracePeer(peer, 'peer.dropped');
   rememberClosedTransfer(peer, 'peer-removed');
+  peer.pendingWithdrawals = [];
+  peer.disclosedOffers?.clear();
   if (qaArmed?.peerId === id) qaCancelPlan();
   clearTimeout(peer.connectTimer);
   clearTimeout(peer.receiveDrain?.timer);
@@ -3680,12 +3682,18 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
   }
   if (matches(active)) state.active = null;
   state.queue = state.queue.filter(job => !matches(job));
-  if (onlyPeer && affected) {
+  if (onlyPeer) {
+    // Catalog controls can be lost during a readiness lapse even with no
+    // receive jobs. Keep verified downloads/jobs, but require a fresh list.
+    let invalidated = false;
     for (const [key, offer] of state.offers) {
-      if (offer.peerId === onlyPeer.id) state.offers.delete(key);
+      if (offer.peerId === onlyPeer.id) {
+        state.offers.delete(key);
+        invalidated = true;
+      }
     }
-    renderRoomFiles();
-    queueMicrotask(startNext);
+    if (affected || (invalidated && !closing)) renderRoomFiles();
+    if (affected) queueMicrotask(startNext);
   }
 }
 function restartHandoffReceives(offer) {
@@ -4254,15 +4262,31 @@ function requestSharedOffers(peer, refresh = false) {
     }
   }
 }
+// A paused/blocked link may miss withdrawals. Retry only when existing
+// readiness/sync events run, in order, before publishing any current catalog.
+function flushPendingWithdrawals(peer) {
+  if (!peerTransferReady(peer) || state.peers.get(peer.id) !== peer) return false;
+  const pending = peer.pendingWithdrawals;
+  for (let sent = 0; sent < (pending?.length || 0); sent += 1) {
+    if (!sendPeer(peer, pending[sent])) {
+      pending.splice(0, sent);
+      return false;
+    }
+  }
+  if (pending) pending.length = 0;
+  return true;
+}
 // File objects remain in the uploader's browser; the signalling server stores none.
 // Each verified peer gets the current room file catalog, including later joiners.
 function syncSharedOffers(peer) {
-  if (!peerTransferReady(peer)) return;
+  if (!flushPendingWithdrawals(peer)) return;
   for (const offer of state.ownOffers) {
     if (peer.syncedOffers.has(offer.offerId)) continue;
     if (sendPeer(peer, { kind: 'file-list', offerId: offer.offerId, files: offer.files,
         resumeVersion: RESUME_VERSION })) {
       peer.syncedOffers.add(offer.offerId);
+      // The offer can only shrink; remember exposure across replay resets.
+      (peer.disclosedOffers ??= new Set()).add(offer.offerId);
     }
   }
 }
@@ -4385,9 +4409,16 @@ function withdrawSharedFile(offerId, fileId) {
   fileMap?.delete(fileId);
   for (const peer of state.peers.values()) {
     peer.sending.get(fileId)?.cancel();
-    const control = { kind: 'file-withdraw', offerId, fileId };
-    if (peerShielded(peer) && peer.syncedOffers.has(offerId)) (peer.shieldedWithdrawals ??= []).push(control);
-    else sendPeer(peer, control);
+    if (peer.disclosedOffers?.has(offerId)) {
+      // Never send identifiers from an undisclosed offer, including while
+      // shielded. Each withdrawn file contributes at most one pending notice.
+      (peer.pendingWithdrawals ??= []).push({ kind: 'file-withdraw', offerId, fileId });
+      if (!offer.files.length) {
+        peer.disclosedOffers.delete(offerId);
+        peer.syncedOffers.delete(offerId);
+      }
+      flushPendingWithdrawals(peer);
+    }
   }
   if (!offer.files.length) {
     state.ownOffers = state.ownOffers.filter(item => item !== offer);
@@ -4419,11 +4450,6 @@ function withdrawPeerFile(peerId, offerId, fileId) {
       // receives before the scheduled startNext microtask can request them.
       // Original recovery deadlines and verified prior saves are preserved.
       suspendReceivesForSignalRecovery(peer);
-      // There may be no queued receives yet; prevent new accepts against a
-      // stale catalogue while awaiting the same ordered barrier.
-      for (const [key, current] of state.offers) {
-        if (current.peerId === peerId) state.offers.delete(key);
-      }
       beginReceiveDrain(peer);
     }
   }
@@ -5659,6 +5685,8 @@ function leaveRoomLocally() {
   // No automatic takeover on an explicit Leave; every mirror is exiting.
   releaseRoomTab(false);
   for (const peer of state.peers.values()) {
+    peer.pendingWithdrawals = [];
+    peer.disclosedOffers?.clear();
     clearTimeout(peer.connectTimer);
     clearTimeout(peer.receiveDrain?.timer);
     peer.pc.close();
