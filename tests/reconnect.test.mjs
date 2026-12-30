@@ -4630,6 +4630,151 @@ test('explicit Leave in a mirrored tab exits the whole group, not tab-left only'
   assert.notEqual(t.run("readRoomExitRevision('5832')"), '');
 });
 
+// Explicit exit should protect local download copies and accepted work,
+// without changing the existing device-wide group-exit semantics.
+for (const scenario of ['verified','empty','sending','receiving','queued','recovering','combined']) {
+  test('exit safeguards '+scenario+' and preserves it when cancelled', async()=>{
+    const t=harness();
+    t.run(`state.code='5832';currentRoomExitRevision=readRoomExitRevision('5832');
+      window.exitPrompts=[];window.exitChoice=false;
+      confirmAction=async(title,message,action)=>{
+        window.exitPrompts.push({title,message,action});return window.exitChoice;
+      };
+      window.events=[];
+      ownerRoomChannel={code:'5832',channel:{postMessage(msg){window.events.push(msg)},close(){}}};
+      window.job={peerId:'p',offerId:'o',fileId:'f',name:'ordinary.txt',size:5,
+        received:0,status:'排队中',url:null,chunks:[],cancelled:false};
+      window.peer={id:'p',name:'Other',sending:new Map(),pc:{close(){}}};
+      state.peers.set('p',window.peer);
+      const scenario=${JSON.stringify(scenario)};
+      if(['verified','empty','combined'].includes(scenario)){
+        const blob=new Blob([scenario==='empty'?'':'hello']);
+        state.jobs.push({...window.job,size:blob.size,received:blob.size,status:'校验通过，点击保存',
+          blob,url:URL.createObjectURL(blob)});
+      }
+      if(scenario==='sending'||scenario==='combined')window.peer.sending.set('outgoing',{cancelled:false});
+      if(scenario==='receiving'||scenario==='combined'){
+        window.job.status='传输中';state.active=window.job;state.jobs.push(window.job);
+      }
+      if(scenario==='queued'){state.queue.push(window.job);state.jobs.push(window.job);}
+      if(scenario==='recovering'){
+        window.job.status='等待连接恢复后重新接收';window.job.recovering=true;state.jobs.push(window.job);
+      }
+      homeEnglish=scenario==='empty';
+    `);
+    const before=[...t.state.jobs], cached=t.state.jobs.find(job=>job.url);
+    await t.run('document.getElementById("leave-room").onclick()');
+    assert.equal(t.run('window.exitPrompts.length'),1,'the destructive Exit must await confirmation');
+    const message=t.run('window.exitPrompts[0].message');
+    const hasCache=['verified','empty','combined'].includes(scenario);
+    const hasWork=!['verified','empty'].includes(scenario);
+    assert.equal(message.includes(scenario==='empty'
+      ? 'Exiting will clear receive caches. Make sure you have saved the files you need.'
+      : '退出将清除接收缓存，请确认所需文件已保存。'),hasCache);
+    assert.equal(message.includes('未完成的传输将中断。'),hasWork);
+    assert.equal(t.state.code,'5832');
+    assert.deepEqual([...t.state.jobs],before);
+    assert.equal(t.revokedUrls.length,0);
+    assert.equal(t.run("window.events.filter(e=>e.type==='leave-all').length"),0);
+    t.run('window.exitChoice=true');
+    await t.run('document.getElementById("leave-room").onclick()');
+    assert.equal(t.state.code,'');
+    assert.equal(t.state.jobs.length,0);
+    assert.equal(t.run("window.events.filter(e=>e.type==='leave-all').length"),1);
+    if(cached)assert.equal(t.revokedUrls.length,1);
+  });
+}
+
+test('idle and unaccepted offers exit directly without unnecessary confirmation', async()=>{
+  for(const pending of [false,true]){
+    const t=harness();
+    t.run(`state.code='5832';window.confirmCalls=0;
+      confirmAction=async()=>{window.confirmCalls++;return false;};
+      if(${pending})state.offers.set('p:o',{peerId:'p',offerId:'o',files:[
+        {id:'f',name:'ordinary.txt',size:5,status:'pending'}]});`);
+    await t.run('document.getElementById("leave-room").onclick()');
+    assert.equal(t.run('window.confirmCalls'),0);
+    assert.equal(t.state.code,'');
+  }
+});
+
+test('mirrored exit preserves cache and synchronized outgoing work on cancellation, then exits all tabs',async()=>{
+  const t=harness();
+  t.run(`window.events=[];window.prompts=[];window.exitChoice=false;
+    confirmAction=async(title,message,action)=>{window.prompts.push({title,message,action});return window.exitChoice};
+    mirroredRoom={code:'5832',session:{id:'member',token:'token'},sources:new Map(),
+      savedBlobs:new Map([['p:o:f',new Blob(['hello'])]]),savedUrls:new Map([['p:o:f','blob:local']]),
+      channel:{postMessage(m){window.events.push(m)},close(){}}};
+    applyMirroredView({code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',
+      hasOutgoingTransfers:true,peers:[],ownOffers:[],offers:[],
+      jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.txt',size:5,received:5,
+        status:'校验通过，点击保存',url:'blob:owner'}],diagnostics:{},feedback:'',feedbackError:false});
+    currentRoomExitRevision=readRoomExitRevision('5832');homeEnglish=true;`);
+  await t.run('document.getElementById("leave-room").onclick()');
+  assert.equal(t.run('window.prompts.length'),1);
+  assert.equal(t.run('window.prompts[0].message'),
+    'Unfinished transfers will be interrupted. Exiting will clear receive caches. Make sure you have saved the files you need.');
+  assert.equal(t.state.jobs[0].url,'blob:local');
+  assert.equal(t.revokedUrls.length,0);
+  assert.equal(t.state.code,'5832');
+  assert.equal(t.run("window.events.filter(e=>e.type==='leave-all').length"),0);
+  t.run('window.exitChoice=true');
+  await t.run('document.getElementById("leave-room").onclick()');
+  assert.equal(t.state.code,'');
+  assert.deepEqual(t.revokedUrls,['blob:local']);
+  assert.equal(t.run("window.events.filter(e=>e.type==='leave-all').length"),1);
+});
+
+test('exit guard sees a mirrored cache handoff before the coalesced snapshot',async()=>{
+  const t=harness();
+  t.run(`window.calls=0;confirmAction=async()=>{window.calls++;return false};
+    state.code='5832';
+    mirroredRoom={code:'5832',savedBlobs:new Map([['p:o:f',new Blob(['hello'])]]),
+      savedUrls:new Map([['p:o:f','blob:local']]),
+      channel:{postMessage(){},close(){}}};`);
+  assert.equal(t.state.jobs.length,0);
+  await t.run('document.getElementById("leave-room").onclick()');
+  assert.equal(t.run('window.calls'),1);
+  assert.equal(t.state.code,'5832');
+  assert.equal(t.revokedUrls.length,0);
+});
+
+test('actual ordinary sender publishes outgoing activity to the room snapshot at send start and finish', async()=>{
+  const t=await linkedFilePeers();
+  const source=new Blob(['hello']);
+  t.sender.state.outbound.set('o',new Map([['f',source]]));
+  t.receiver.state.offers.set('sender:o',{peerId:'sender',offerId:'o',files:[
+    {id:'f',name:'hello.txt',size:source.size,status:'pending'}]});
+  t.sender.run(`window.events=[];ownerRoomChannel={code:'5832',
+    channel:{postMessage(message){window.events.push(message)},close(){}}};`);
+  t.receiver.run('acceptFile(state.offers.get("sender:o"),state.offers.get("sender:o").files[0])');
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.equal(await t.receiver.savedBlobs[0].text(),'hello');
+  assert.deepEqual(Array.from(t.sender.run("window.events.filter(e=>e.type==='snapshot').map(e=>e.view.hasOutgoingTransfers)")),[true,false]);
+});
+
+test('a newly verified cache during the exit confirmation gets its own warning', async()=>{
+  const t=await linkedFilePeers();
+  const source=new Blob(['hello']);
+  t.sender.state.outbound.set('o',new Map([['f',source]]));
+  t.receiver.state.offers.set('sender:o',{peerId:'sender',offerId:'o',files:[
+    {id:'f',name:'hello.txt',size:source.size,status:'pending'}]});
+  t.receiver.run(`window.prompts=[];confirmAction=async(title,message)=>{
+    window.prompts.push(message);
+    if(window.prompts.length===1)return new Promise(resolve=>window.confirmExit=resolve);
+    return false;
+  };acceptFile(state.offers.get('sender:o'),state.offers.get('sender:o').files[0]);`);
+  const leaving=t.receiver.run('leaveRoomEverywhere()');
+  assert.equal(t.receiver.run('window.prompts[0]'),'未完成的传输将中断。');
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  t.receiver.run('window.confirmExit(true)');
+  await leaving;
+  assert.equal(t.receiver.run('window.prompts[1]'),'退出将清除接收缓存，请确认所需文件已保存。');
+  assert.equal(t.receiver.state.code,'5832');
+  assert.ok(t.receiver.state.jobs[0].url);
+  assert.equal(t.receiver.revokedUrls.length,0);
+});
+
 test('closing a mirrored view never sets the deliberate room-exit marker', () => {
   const t = harness();
   t.run(`window.events = [];

@@ -143,6 +143,8 @@ window.__rtcEvidence=()=>({
   signal:state.ws?.readyState===WebSocket.OPEN,
   jobs:state.jobs.length,offers:state.offers.size
 });
+window.__rtcExitView=()=>({follower:!!mirroredRoom,signal:!!state.ws,
+  sending:mirroredRoom?.view?.hasOutgoingTransfers===true});
 window.__rtcShieldTakeoverEvidence=()=>({
   owner:!mirroredRoom, resumed:state.lastRoomEntry==='resumed',
   unknown:state.shieldPolicyUncertain,
@@ -610,7 +612,16 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "35c69590965d64816c2181eb64472b21fd3b32a9"
+CURRENT_APP_BLOB = "d16e72cde19c958cffccc8d2d4ab014a575cdfad"
+EXIT_CONFIRMATION_BASE_APP_BLOB = "35c69590965d64816c2181eb64472b21fd3b32a9"
+EXIT_CONFIRMATION_REVERT = (
+    ('  "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",\n', '  "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",\n  "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",\n'),
+    ('function hasOutgoingTransfers() {\n  return [...state.peers.values()].some(peer => peer.sending?.size);\n}\nfunction roomViewSnapshot() {\n', 'function roomViewSnapshot() {\n'),
+    ('    roomEntry: state.lastRoomEntry,\n    hasOutgoingTransfers: hasOutgoingTransfers(),\n    ...(QA_MODE', '    roomEntry: state.lastRoomEntry,\n    ...(QA_MODE'),
+    ('  // Send-only tabs may not otherwise render while sending. Publish the\n  // existing owner state to same-profile followers at both boundaries.\n  broadcastRoomView();\n  try {\n    // For large files hash exactly the same chunks that are sent, rather', '  try {\n    // For large files hash exactly the same chunks that are sent, rather'),
+    ('    peer.sending.delete(request.fileId);\n    finishSendDrain(peer);\n    broadcastRoomView();\n  }\n}\n', '    peer.sending.delete(request.fileId);\n    finishSendDrain(peer);\n  }\n}\n'),
+    ("  let warnedCopies = false, warnedWork = false;\n  for (;;) {\n    if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;\n    // Ordinary Save is only a download request, not confirmation of a\n    // successful write. Mirror handoff can precede its next UI snapshot.\n    const hasCopies = state.jobs.some(job => job.url) || !!mirroredRoom?.savedUrls?.size;\n    const hasWork = Boolean(state.active || state.queue.length ||\n      state.jobs.some(job => job.recovering || job.streamSession) ||\n      (mirroredRoom ? mirroredRoom.view?.hasOutgoingTransfers : hasOutgoingTransfers()));\n    if ((!hasCopies || warnedCopies) && (!hasWork || warnedWork)) break;\n    const warning = [\n      hasWork ? tr('未完成的传输将中断。', 'Unfinished transfers will be interrupted.') : '',\n      hasCopies ? tr('退出将清除接收缓存，请确认所需文件已保存。',\n        'Exiting will clear receive caches. Make sure you have saved the files you need.') : '',\n    ].filter(Boolean).join(homeEnglish ? ' ' : '');\n    if (!await confirmAction(tr('退出配对','Exit pairing'), warning, tr('退出','Exit'))) return;\n    // Let a receive finishing while the dialog was open trigger the\n    // newly applicable cache warning before committing the group exit.\n    warnedCopies ||= hasCopies;\n    warnedWork ||= hasWork;\n  }\n", "  if (state.active && !await confirmAction(tr('退出配对','Exit pairing'),\n      '当前有文件正在传输，退出将中断此任务。确定退出？', tr('退出','Exit'))) return;\n  if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;\n"),
+)
 CATALOG_APP_BLOB = "23e0a2ad19fa349efc005b7601974e5db9b525cd"
 SOURCE_CONFIRM_REVERT = (
     ('  "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",\n  "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",\n  "暂时无法确认是原发送设备。请确认来源后重新接收。": "The original sender could not be verified. Confirm the source and receive again.",\n  "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",\n  "原下载数据不可用": "Previous download data unavailable",\n', '  "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",\n  "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",\n  "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",\n  "原下载数据不可用": "Previous download data unavailable",\n'),
@@ -744,6 +755,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, previous in EXIT_CONFIRMATION_REVERT:
+        assert source.count(candidate) == 1, "exit confirmation reverse hunk not unique"
+        source = source.replace(candidate, previous)
+    assert app_blob_sha(source) == EXIT_CONFIRMATION_BASE_APP_BLOB, "exit reverse did not restore exact source-confirmation baseline"
     for candidate, previous in SOURCE_CONFIRM_REVERT:
         assert source.count(candidate) == 1, "source confirmation reverse hunk not unique"
         source = source.replace(candidate, previous)
@@ -1449,6 +1464,16 @@ def source_confirmation_attempt(a, b):
     prior.get_by_role("button", name="接收", exact=True).click(timeout=8000)
     verify_ordinary_download(b, prior, *fixtures[0])
     b.evaluate("name => window.__rtcRememberReceipt(name)", names[0])
+    def open_follower(owner):
+        follower = owner.context.new_page()
+        follower.goto(BASE + "/")
+        follower.locator("#room-code-input").fill(owner.locator("#room-code-input").input_value())
+        follower.locator("#enter-room").click()
+        follower.locator("#room-screen").wait_for(state="visible",timeout=10000)
+        view=follower.evaluate("window.__rtcExitView()")
+        assert view["follower"] and not view["signal"],view
+        return follower
+    sender_follower = open_follower(a)
     a.evaluate("name => window.__rtcGateSource(name)", names[1])
     b.get_by_role("button", name="接收全部 (2)", exact=True).click(timeout=8000)
     a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
@@ -1456,6 +1481,24 @@ def source_confirmation_attempt(a, b):
         const e=window.__rtcReceiveEvidence();
         return e.receiving && e.received===256*1024 && e.native && e.verified;
     }""", timeout=8000)
+    def cancel_exit(page, expected):
+        page.locator("#leave-room").click()
+        page.locator("#action-confirmation").wait_for(state="visible", timeout=5000)
+        assert page.locator("#action-confirm-message").inner_text()==expected
+        page.locator("#action-confirm-cancel").click()
+        assert page.locator("#room-screen").is_visible()
+    # User-facing Exit must protect both directions of the normal in-flight
+    # transfer and the prior verified cache without altering the jobs.
+    work = "未完成的传输将中断。"
+    cache = "退出将清除接收缓存，请确认所需文件已保存。"
+    cancel_exit(a, work)
+    sender_follower.wait_for_function("window.__rtcExitView().sending",timeout=5000)
+    cancel_exit(sender_follower, work)
+    sender_follower.close()
+    cancel_exit(b, work + cache)
+    assert a.evaluate("window.__rtcSourceHeld()")
+    assert b.evaluate("window.__rtcReceiptRetained()")
+    assert b.evaluate("names=>window.__rtcQueueEvidence(names).remaining", names)==1
     b.evaluate("window.__rtcPinReceive()")
     try:
         a.evaluate("window.__rtcLoseOwnSession()")
@@ -1509,6 +1552,43 @@ def source_confirmation_attempt(a, b):
         "originalReceiveRecordsRetained":True,"verifiedPriorReceiptRetained":True,
         "localizedRelatedRowNotice":True,"explicitFreshReceivesFromZero":2,
         "downloadsByteAndSha256Verified":3}),flush=True)
+    # A newly verified empty file is still only a browser-local copy.
+    empty_name = "exit-empty.bin"
+    a.locator("#send-files").set_input_files([
+        {"name":empty_name,"mimeType":"application/octet-stream","buffer":b""}])
+    empty = b.locator("#incoming-requests .file-row").filter(has_text=empty_name)
+    empty.get_by_role("button",name="接收",exact=True).click(timeout=8000)
+    empty.locator("a.download-link").wait_for(timeout=10000)
+    # No extra server member: a same-profile mirror receives the existing
+    # snapshot/blob inventory and can cancel or confirm the same group exit.
+    follower = open_follower(b)
+    mirror_empty = follower.locator("#incoming-requests .file-row").filter(has_text=empty_name)
+    mirror_empty.locator("a.download-link").wait_for(timeout=10000)
+    cancel_exit(follower, cache)
+    assert b.locator("#room-screen").is_visible()
+    verify_ordinary_download(follower,mirror_empty,empty_name,b"")
+    follower.locator("#room-language").click()
+    english_cache = "Exiting will clear receive caches. Make sure you have saved the files you need."
+    cancel_exit(follower, english_cache)
+    # Clicking Save does not acknowledge OS persistence; the warning remains
+    # until the copies are cleared. Confirmed exit uses the existing group exit.
+    follower.locator("#leave-room").click()
+    assert follower.locator("#action-confirm-message").inner_text()==english_cache
+    follower.locator("#action-confirm-accept").click()
+    for page in (b,follower):
+        page.locator("#home-screen").wait_for(state="visible", timeout=10000)
+        assert page.locator("#incoming-requests a.download-link").count()==0
+    a.locator("#peer-list .device-row").wait_for(state="hidden",timeout=10000)
+    assert a.locator("#room-screen").is_visible()
+    a.locator("#leave-room").click()
+    a.locator("#home-screen").wait_for(state="visible",timeout=10000)
+    follower.close()
+    print("ORDINARY_EXIT_CONFIRMATION",json.dumps({
+        "scope":"same-host native Chromium normal entry",
+        "senderWarning":True,"mirrorSenderWarning":True,"activeQueueAndCacheWarning":True,
+        "mirrorCacheWarningZhEn":True,"cancelPreservedPairingAndReceipts":True,
+        "zeroByteDownloadByteAndSha256Verified":True,"mirrorConfirmedWholeGroupExit":True,
+        "independentPeerStayedUntilIdleExit":True}),flush=True)
     return "passed"
 
 
@@ -1519,7 +1599,7 @@ def mixed_ordinary_attempt(a, b):
     assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
     print("MIXED_ORDINARY_RELEASES", json.dumps({
           "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
-          "updatedRelease":"source-confirmation-candidate", "formalAppBlob":FORMAL_APP_BLOB,
+          "updatedRelease":"exit-confirmation-candidate", "formalAppBlob":FORMAL_APP_BLOB,
           "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
           "scope":"same-host-native-chromium-normal-entry"}), flush=True)
     assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"

@@ -294,7 +294,6 @@ const englishMessages = {
   "等待进度同步": "Waiting for progress synchronization",
   "正在估算速度…": "Estimating speed…",
   "空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地": "Empty files (0 B) may not save on some devices. Verification does not mean the file is saved locally.",
-  "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",
   "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",
   "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
   "流式能力检测失败": "Streaming support check failed.",
@@ -663,12 +662,16 @@ function closeOwnerRoomChannel(notifyChanging = true) {
   owner.channel.close();
   owner.saveChannel?.close();
 }
+function hasOutgoingTransfers() {
+  return [...state.peers.values()].some(peer => peer.sending?.size);
+}
 function roomViewSnapshot() {
   return {
     code: state.code, name: deviceName(), transportTabId: localRoomTabId,
     shieldVersion:SHIELD_VERSION,
     connected: state.ws?.readyState === WebSocket.OPEN && Boolean(state.generation),
     roomEntry: state.lastRoomEntry,
+    hasOutgoingTransfers: hasOutgoingTransfers(),
     ...(QA_MODE && ownerRoomChannel?.saveChannel ? {
       streamDelegation:true, streamPickerRevision,
       streamPickerBusy:streamPickerPending || Boolean(streamWriterSession)
@@ -2967,6 +2970,9 @@ async function startSendingFile(peer, request) {
     peer.sending.delete(request.fileId);
     return;
   }
+  // Send-only tabs may not otherwise render while sending. Publish the
+  // existing owner state to same-profile followers at both boundaries.
+  broadcastRoomView();
   try {
     // For large files hash exactly the same chunks that are sent, rather
     // than rereading the entire source after the last chunk. Small files
@@ -3088,6 +3094,7 @@ async function startSendingFile(peer, request) {
   } finally {
     peer.sending.delete(request.fileId);
     finishSendDrain(peer);
+    broadcastRoomView();
   }
 }
 
@@ -5725,9 +5732,27 @@ async function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
   if (!code) return;
   const revision = currentRoomExitRevision;
-  if (state.active && !await confirmAction(tr('退出配对','Exit pairing'),
-      '当前有文件正在传输，退出将中断此任务。确定退出？', tr('退出','Exit'))) return;
-  if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;
+  let warnedCopies = false, warnedWork = false;
+  for (;;) {
+    if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;
+    // Ordinary Save is only a download request, not confirmation of a
+    // successful write. Mirror handoff can precede its next UI snapshot.
+    const hasCopies = state.jobs.some(job => job.url) || !!mirroredRoom?.savedUrls?.size;
+    const hasWork = Boolean(state.active || state.queue.length ||
+      state.jobs.some(job => job.recovering || job.streamSession) ||
+      (mirroredRoom ? mirroredRoom.view?.hasOutgoingTransfers : hasOutgoingTransfers()));
+    if ((!hasCopies || warnedCopies) && (!hasWork || warnedWork)) break;
+    const warning = [
+      hasWork ? tr('未完成的传输将中断。', 'Unfinished transfers will be interrupted.') : '',
+      hasCopies ? tr('退出将清除接收缓存，请确认所需文件已保存。',
+        'Exiting will clear receive caches. Make sure you have saved the files you need.') : '',
+    ].filter(Boolean).join(homeEnglish ? ' ' : '');
+    if (!await confirmAction(tr('退出配对','Exit pairing'), warning, tr('退出','Exit'))) return;
+    // Let a receive finishing while the dialog was open trigger the
+    // newly applicable cache warning before committing the group exit.
+    warnedCopies ||= hasCopies;
+    warnedWork ||= hasWork;
+  }
   // Persistent room-scoped revision closes tabs delayed by background
   // throttling and prevents their queued Web Lock from reviving this room.
   try {

@@ -371,6 +371,12 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     b.locator('#toggle-diagnostics').click()
 
     b.locator('#leave-room').click()
+    assert '未完成的传输将中断。' in b.locator('#action-confirm-message').inner_text()
+    b.locator('#action-confirm-cancel').click()
+    assert b.locator('#room-screen').is_visible()
+    assert b.locator('#incoming-requests').get_by_role('button', name='取消').count() == 1
+    b.locator('#leave-room').click()
+    b.locator('#action-confirm-accept').click()
     b.locator('#home-screen').wait_for(state='visible')
     a.locator('#peer-list .device-row').wait_for(state='hidden')
 
@@ -441,6 +447,12 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         '直连未就绪', '文件直连就绪',
     ), 'real remote member stays in the room after owner-tab closure'
     duplicate.locator('#leave-room').click()
+    assert '未完成的传输将中断。' in duplicate.locator('#action-confirm-message').inner_text()
+    duplicate.locator('#action-confirm-cancel').click()
+    assert duplicate.locator('#room-screen').is_visible()
+    assert duplicate.locator('#incoming-requests').get_by_role('button', name='取消').count() == 1
+    duplicate.locator('#leave-room').click()
+    duplicate.locator('#action-confirm-accept').click()
     duplicate.locator('#home-screen').wait_for(state='visible')
 
     # Abruptly closing the transport-holding tab must also trigger automatic
