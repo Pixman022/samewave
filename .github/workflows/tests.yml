@@ -5,15 +5,62 @@ on:
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.14.10'
+            lane: production
+          - python: '3.13.18'
+            lane: compatibility
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.python }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: pip install -r requirements.txt
+      - name: Create clean runtime environment
+        run: |
+          python -m venv "$RUNNER_TEMP/samewave-runtime"
+          echo "$RUNNER_TEMP/samewave-runtime/bin" >> "$GITHUB_PATH"
+      - name: Install and verify exact runtime versions
+        env:
+          EXPECTED_PYTHON: ${{ matrix.python }}
+          RUNTIME_LANE: ${{ matrix.lane }}
+        run: |
+          python -m pip install --no-cache-dir -r requirements.txt
+          python -m pip check
+          python - <<'PY'
+          import os
+          import platform
+          import re
+          from importlib.metadata import distributions
+          from pathlib import Path
+
+          version = platform.python_version()
+          assert version == os.environ["EXPECTED_PYTHON"], version
+          if os.environ["RUNTIME_LANE"] == "production":
+              assert Path(".python-version").read_text().strip() == version
+
+          def normalized(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          expected = {}
+          for line in Path("requirements.txt").read_text().splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              name, pinned = line.split("==", 1)
+              expected[normalized(name)] = pinned
+          tools = {"pip", "setuptools", "wheel"}
+          actual = {normalized(d.metadata["Name"]): d.version for d in distributions()
+                    if normalized(d.metadata["Name"]) not in tools}
+          assert actual == expected, {"expected": expected, "actual": actual}
+          print("Python runtime:", version)
+          print("Verified exact runtime dependencies:", dict(sorted(actual.items())))
+          PY
       # ubuntu-latest includes pwsh; fail if unavailable instead of silently
       # skipping the local-only hash verifier smoke checks.
       - name: Require PowerShell for saved-file verifier tests
@@ -28,10 +75,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version-file: '.python-version'
       - name: Install UI harness and Chromium
         run: |
-          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m pip check
           python -m playwright install --with-deps chromium
       - name: Run desktop/mobile offline UI regression (mock P2P)
         run: python tests/offline_room_ui.py
@@ -128,10 +176,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version-file: '.python-version'
       - name: Install browser compatibility harness
         run: |
-          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m pip check
           python -m playwright install --with-deps ${{ matrix.browser }}
       - name: Start local signalling server
         run: |
