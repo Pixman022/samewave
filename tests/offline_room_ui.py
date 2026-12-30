@@ -168,6 +168,7 @@ def assert_receive_review(browser, width, height, label):
         renderPeers();
     }""")
     assert cancelled_retry.count() == 0
+    assert page.evaluate("!state.offers.has('cancelled-peer:cancelled-offer')")
     assert page.evaluate("!window.cancelledRetryFocus.isConnected && document.activeElement===document.body")
     page.keyboard.press('Enter')
     assert page.evaluate("!window.__messages.some(m => m.packet.fileId==='cancelled-a')")
@@ -178,7 +179,13 @@ def assert_receive_review(browser, width, height, label):
         await receiveChannel(peer,JSON.stringify({kind:'file-list',offerId:'cancelled-offer',
             files:[{id:'cancelled-a',name:'cancelled.bin',size:19}]}));
     }""")
-    assert page.evaluate("state.offers.get('cancelled-peer:cancelled-offer')===window.cancelledCatalog")
+    # Readiness loss invalidates even idle catalogs. The unchanged cancelled
+    # job remains retryable only after the fresh matching announcement.
+    assert page.evaluate("""() => {
+        const current=state.offers.get('cancelled-peer:cancelled-offer');
+        return current && current!==window.cancelledCatalog && current.files[0].status==='failed'
+            && state.jobs.find(j => j.fileId==='cancelled-a')?.status==='已取消';
+    }""")
     assert cancelled_retry.is_enabled()
     assert page.evaluate("document.activeElement===document.body")
     cancelled_retry.focus()
