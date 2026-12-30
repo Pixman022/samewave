@@ -144,7 +144,7 @@ window.__rtcEvidence=()=>({
   jobs:state.jobs.length,offers:state.offers.size
 });
 window.__rtcExitView=()=>({follower:!!mirroredRoom,signal:!!state.ws,
-  sending:mirroredRoom?.view?.hasOutgoingTransfers===true});
+  sending:mirroredRoom?.view?.hasOutgoingTransfers===true,jobs:state.jobs.length});
 window.__rtcShieldTakeoverEvidence=()=>({
   owner:!mirroredRoom, resumed:state.lastRoomEntry==='resumed',
   unknown:state.shieldPolicyUncertain,
@@ -1572,12 +1572,17 @@ def source_confirmation_attempt(a, b):
     cancel_exit(follower, english_cache)
     # Clicking Save does not acknowledge OS persistence; the warning remains
     # until the copies are cleared. Confirmed exit uses the existing group exit.
+    urls = [empty.locator("a.download-link").get_attribute("href"),
+            mirror_empty.locator("a.download-link").get_attribute("href")]
     follower.locator("#leave-room").click()
     assert follower.locator("#action-confirm-message").inner_text()==english_cache
     follower.locator("#action-confirm-accept").click()
-    for page in (b,follower):
+    for page,url in zip((b,follower),urls):
         page.locator("#home-screen").wait_for(state="visible", timeout=10000)
-        assert page.locator("#incoming-requests a.download-link").count()==0
+        # The hidden owner-room DOM may remain until re-entry; prove the
+        # actual local receipt state and former download URL were released.
+        assert page.evaluate("window.__rtcExitView().jobs")==0
+        assert page.evaluate("async url=>{try{await fetch(url);return false;}catch{return true;}}",url)
     a.locator("#peer-list .device-row").wait_for(state="hidden",timeout=10000)
     assert a.locator("#room-screen").is_visible()
     a.locator("#leave-room").click()
