@@ -175,7 +175,7 @@ const englishMessages = {
   "正在建立直连": "Connecting",
   "在线状态待确认": "Online status unconfirmed",
   "暂无已连接设备": "No connected devices",
-  "请在其他设备输入相同配对码": "Enter the same pairing code on another device.",
+  "在其他设备打开同一网站地址，输入相同配对码。": "Open the same website on another device and enter the same pairing code.",
   "已分享": "Shared",
   "等待配对连接": "Waiting for pairing",
   "等待设备直连": "Waiting for direct connections",
@@ -1257,6 +1257,37 @@ function feedback(text, error = false) {
   scheduleRoomView();
 }
 let toastTimer = null;
+let receiveFocusRevealFrame = null;
+// A room notice temporarily makes the header sticky. Keep keyboard-focused
+// file actions visible without changing the notice, focus, or pointer scroll.
+function queueReceiveFocusReveal() {
+  if ($('room-screen').hidden || $('toast').hidden ||
+      receiveFocusRevealFrame !== null || typeof window.requestAnimationFrame !== 'function') return;
+  receiveFocusRevealFrame = window.requestAnimationFrame(() => {
+    receiveFocusRevealFrame = null;
+    if ($('room-screen').hidden || $('toast').hidden) return;
+    const root = $('incoming-requests'), action = document.activeElement;
+    if (!action || !root.contains(action) || !receiveActionKeys.has(action) ||
+        action.disabled || !action.matches(':focus-visible')) return;
+    const header = $('room-toast-slot').closest('.site-header');
+    if (!header || getComputedStyle(header).position !== 'sticky') return;
+    const cover = header.getBoundingClientRect(), rect = action.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.right <= cover.left || rect.left >= cover.right) return;
+    // On desktop the file list can clip its own contents. Do not move the
+    // document for a region the header isn't actually covering.
+    const rootBox = root.getBoundingClientRect();
+    const listClips = /^(auto|scroll|hidden|clip)$/.test(getComputedStyle(root).overflowY);
+    const top = Math.max(0, rect.top, listClips ? rootBox.top : 0);
+    const bottom = Math.min(window.innerHeight, rect.bottom, listClips ? rootBox.bottom : window.innerHeight);
+    if (bottom <= top || bottom <= cover.top || top >= cover.bottom ||
+        cover.bottom >= window.innerHeight) return;
+    // Use the smallest document scroll that clears the sticky header, with
+    // a small outline gap only when the whole control fits below it.
+    const gap = Math.min(6, Math.max(0, window.innerHeight - cover.bottom - rect.height));
+    const delta = Math.max(-window.scrollY, Math.floor(rect.top - cover.bottom - gap));
+    if (delta < 0) window.scrollBy(0, delta);
+  });
+}
 function showToast(message, tone = 'success', visualOnly = false) {
   if (toastTimer !== null) clearTimeout(toastTimer);
   lastToastText = canonicalUiText(message);
@@ -1271,6 +1302,7 @@ function showToast(message, tone = 'success', visualOnly = false) {
     tone === 'info' ? 'info' : tone === 'error' ? 'circle-x' : 'triangle-exclamation-point', 16));
   $('toast-message').textContent = uiText(lastToastText);
   toast.hidden = false;
+  queueReceiveFocusReveal();
   toastTimer = setTimeout(() => {
     toast.hidden = true;
     lastToastText = '';
@@ -4502,7 +4534,7 @@ function renderPeers() {
     : '—';
   if (!peers.length) {
     list.append(elem('p', 'empty', present
-      ? uiText('请在其他设备输入相同配对码')
+      ? uiText('在其他设备打开同一网站地址，输入相同配对码。')
       : tr('连接恢复后将显示设备', 'Devices will appear when connected')));
   }
   const statusParts = [];
@@ -5176,6 +5208,7 @@ async function confirmAction(title, message, actionLabel) {
   });
 }
 const receiveActionKeys = new WeakMap();
+$('incoming-requests').addEventListener('focusin', queueReceiveFocusReveal);
 function replaceReceiveRows(root, rows, focused, next) {
   if (!focused || !next || next.disabled) {
     root.replaceChildren(...rows);
@@ -5286,8 +5319,14 @@ function renderRoomFiles() {
     row.append(info);
     const actions = elem('div', 'job-actions');
     if (!job && file.status === 'pending') {
-      const button = addButton(actions, '接收', () => acceptFile(offer, file));
+      const button = elem('button', 'secondary small-button', uiText('接收'));
+      button.type = 'button';
+      // replaceReceiveRows keeps the live focused node and replaces onclick
+      // with the current offer/file handler after an unrelated catalog update.
+      button.onclick = () => acceptFile(offer, file);
       button.disabled = mirrorActionsUnavailable() || !peerTransferReady(state.peers.get(offer.peerId));
+      trackReceiveAction(button, {peerId:offer.peerId,offerId:offer.offerId,fileId:file.id}, 'receive');
+      actions.append(button);
       if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
         const peer = state.peers.get(offer.peerId);
         if (peer.streamReceiveVersion === STREAM_VERSION) {

@@ -1,9 +1,9 @@
 """Fresh-profile and short-view focus observations on the exact formal runtime.
 
 Use two local independent signaling sites, actual browser entry + native RTC,
-and an actual sender share notice. No policy override, fabricated toast, app
-layout or copy changes. Narrow viewport desktop keyboard is not mobile keyboard
-or screen reader acceptance. A finding does not make the observation run fail.
+and an actual sender share notice. No policy override or fabricated toast.
+Candidate gate: reproduced focus failures must be absent. Narrow viewport desktop
+keyboard is not mobile keyboard or screen reader acceptance.
 """
 import hashlib
 import json
@@ -20,7 +20,7 @@ for url in (BASE,ALT):
     assert parsed.scheme=="http" and parsed.hostname in {"127.0.0.1","localhost","::1"}
     assert not parsed.username and not parsed.password and not parsed.path and not parsed.query and not parsed.fragment
 assert BASE!=ALT
-APP_BLOB="6f5c98dd213c71a3a79a634e1cd210a5b0415e7a"
+APP_BLOB="23d6e65f1e9365d43eced69bcad6adfd7f572ae5"
 PINS={"public/app.js":APP_BLOB,"server.py":"5f092c2615afd9e0029e2e778f519d43bb0e018d",
       "public/index.html":"41fbb8f05274dd04220d5b29cd1d01dfebbfc803",
       "public/styles.css":"765663a0940c6dd391c8314b20cdf6fdb76b5f64"}
@@ -36,6 +36,16 @@ for path,sha in PINS.items():
 
 # Passive readiness evidence only; no controller methods are replaced.
 OBSERVE="""
+// Pass-through scroll observer: the browser still receives exactly the
+// original arguments. Distinguish our explicit scrolls from scroll anchoring.
+window.__firstUseScrollByEvents=[];
+{
+  const nativeScrollBy=window.scrollBy;
+  window.scrollBy=function(...args) {
+    window.__firstUseScrollByEvents.push(args);
+    return nativeScrollBy.apply(window,args);
+  };
+}
 window.__firstUseEvidence=()=>({
   signal:state.ws?.readyState===WebSocket.OPEN,
   peers:[...state.peers.values()].map(p=>({
@@ -106,7 +116,7 @@ def wait_empty(page):
 def waiting(page):
     status=wait_empty(page)
     assert status["status"]=="Waiting for devices",status
-    assert status["instruction"]=="Enter the same pairing code on another device.",status
+    assert status["instruction"]=="Open the same website on another device and enter the same pairing code.",status
     return status
 
 
@@ -254,6 +264,10 @@ FOCUS_GEOMETRY="""
 """
 
 
+def settle_frames(page):
+    page.evaluate("() => new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+
+
 def focused(page):
     return page.evaluate(FOCUS_GEOMETRY)
 
@@ -276,6 +290,7 @@ def focus_case(sender,page,index,tag):
     assert before["rowName"]==target and before["rect"]["top"]>=-1 and before["rect"]["top"]<55,before
     assert before["hitTargets"]>0 and before["focusVisible"] and not before["toastVisible"],before
     page.screenshot(path=str(ART/f"focus-{tag}-before.png"),animations="disabled")
+    scroll_count_before=page.evaluate("window.__firstUseScrollByEvents.length")
 
     # Normal product notice caused by a real peer sharing one harmless file.
     # No direct calls to notify/showToast, no fake arrival or layout mutations.
@@ -287,28 +302,49 @@ def focus_case(sender,page,index,tag):
         (/分享了 1 个文件/.test(text)||/shared 1 file/.test(text)) &&
         getComputedStyle(document.querySelector('.site-header')).position==='sticky';
     }""",timeout=12000)
+    settle_frames(page)
     beforeBring=focused(page)
     page.bring_to_front()
+    settle_frames(page)
     during=focused(page)
     page.screenshot(path=str(ART/f"focus-{tag}-during.png"),animations="disabled")
     page.keyboard.press("Tab")
+    settle_frames(page)
     forward=focused(page)
     page.screenshot(path=str(ART/f"focus-{tag}-tab.png"),animations="disabled")
     page.keyboard.press("Shift+Tab")
+    settle_frames(page)
     backward=focused(page)
     page.screenshot(path=str(ART/f"focus-{tag}-shift-tab.png"),animations="disabled")
     assert all(x.get("toastVisible") for x in (during,forward,backward)),(during,forward,backward)
     expected_forward=f"ui-review-{index+1:02}.txt"
     remains=all(x.get("rowName")==target and x.get("action")==before["action"] for x in (beforeBring,during))
     navigation=forward.get("rowName")==expected_forward and backward.get("rowName")==target
+    def fully_visible(e):
+        return (e.get("rowName") and e["focusVisible"] and e["visibleArea"]>0 and
+                e["notCoveredArea"]==e["visibleArea"] and
+                e["hitTargets"]==e["hitSamples"]==9 and
+                e["rect"]["top"]>=e["header"]["bottom"]-1 and
+                e["rect"]["bottom"]<=e["viewport"]["height"]+1)
+    during_scrolls=page.evaluate("window.__firstUseScrollByEvents.slice(%d)"%scroll_count_before)
+    scroll_count_during=page.evaluate("window.__firstUseScrollByEvents.length")
+    page.locator("#toast").wait_for(state="hidden",timeout=10000)
+    settle_frames(page)
+    after_hide=focused(page)
+    page.screenshot(path=str(ART/f"focus-{tag}-after-hide.png"),animations="disabled")
+    scroll_count_after=page.evaluate("window.__firstUseScrollByEvents.length")
     record={"tag":tag,"focusRetained":remains,"tabNavigationExpected":navigation,"before":before,
-            "beforeBringToFront":beforeBring,"during":during,"tab":forward,"shiftTab":backward}
-    # The finding is a measured result, not a harness failure. Unexpected
-    # focus loss is recorded even if the overlay disappears with time.
+            "beforeBringToFront":beforeBring,"during":during,"tab":forward,"shiftTab":backward,
+            "afterHide":after_hide,"scrollByDuringToast":during_scrolls,
+            "noExplicitScrollAfterHide":scroll_count_after==scroll_count_during}
+    record["allKeyboardActionsFullyVisible"]=all(fully_visible(e) for e in (during,forward,backward))
     record["obscuredStages"]=[stage for stage in ("during","tab","shiftTab")
                             if record[stage].get("fullyObscuredByHeader")]
-    record["finding"]=not remains or not navigation or bool(record["obscuredStages"])
+    record["finding"]=not (remains and navigation and record["allKeyboardActionsFullyVisible"] and
+        record["noExplicitScrollAfterHide"] and after_hide.get("rowName")==target and
+        after_hide.get("hitTargets",0)>0 and not after_hide.get("toastVisible"))
     print("FIRST_USE_STICKY_FOCUS_OBSERVATION",json.dumps(record),flush=True)
+    assert not record["finding"],record
     return record
 
 
@@ -351,6 +387,10 @@ def run(browser):
     rename_home(receiver,"UI mobile")
     enter(receiver,code)
     first_wait=waiting(receiver)
+    set_presentation(receiver,"room","zh-CN","light")
+    assert receiver.locator("#peer-list .empty").inner_text()=="在其他设备打开同一网站地址，输入相同配对码。"
+    receiver.screenshot(path=str(ART/"different-site-waiting-zh.png"),animations="disabled")
+    set_presentation(receiver,"room","en","light")
     open_home(sender,ALT)
     assert sender.locator("html").get_attribute("lang")=="zh-CN"
     assert sender.evaluate("localStorage.getItem('orbit-pair-language')") is None
@@ -404,13 +444,61 @@ def run(browser):
     key.locator("#toast").wait_for(state="hidden",timeout=10000)
     set_presentation(key,"room","en","dark")
     cases.append(focus_case(sender,key,6,"receive-en-dark"))
+    # The preserved Receive node must still invoke the current real action
+    # once. After the pending action becomes a job, the old node is retired.
+    assert focused(key)["rowName"]=="ui-review-06.txt"
+    key.evaluate("window.__oldPendingButton=document.activeElement")
+    key.keyboard.press("Enter")
+    row(key,6).locator("a.download-link").wait_for(state="visible",timeout=30000)
+    assert key.evaluate("!window.__oldPendingButton.isConnected && document.activeElement===document.body")
+    assert len([j for j in key.evaluate("window.__firstUseEvidence().jobs") if j["name"]=="ui-review-06.txt"])==1
+    pending_saved=save_once(key,6,payloads[6])
+    assert "Ready to save" in pending_saved["rowAfterSave"]
+    key.locator("#toast").wait_for(state="hidden",timeout=10000)
+    # Deletion of a focused pending file must retain the established safe
+    # fallback (no ghost control, no unexpected request to another file).
+    row(key,7).locator(".job-actions > button").focus()
+    key.keyboard.press("Tab")
+    assert focused(key)["rowName"]=="ui-review-08.txt",focused(key)
+    key.evaluate("window.__withdrawnPendingButton=document.activeElement")
+    sender.locator("#sent-files .file-row").filter(
+        has=sender.get_by_text("ui-review-08.txt",exact=True)).locator("button").click()
+    row(key,8).wait_for(state="detached",timeout=15000)
+    assert key.evaluate("!window.__withdrawnPendingButton.isConnected && document.activeElement===document.body")
+    assert all(j["name"]!="ui-review-08.txt" for j in key.evaluate("window.__firstUseEvidence().jobs"))
+    print("FIRST_USE_PENDING_ACTION_RESULT",json.dumps({"keyboardReceiveVerified":pending_saved,
+           "oldPendingRetired":True,"withdrawnPendingFocusReleased":True}),flush=True)
+    # Ordinary pointer Save is not a keyboard focus request. Only test the
+    # browser-observed modality; a pointer-focused button must not initiate
+    # our keyboard-specific automatic scroll.
+    key.locator("#toast").wait_for(state="hidden",timeout=10000)
+    save_once(key,3,payloads[3])
+    pointer=focused(key)
+    pointer_guard={"observedPointerSaveFocus":pointer.get("rowName")=="ui-review-03.txt" and not pointer.get("focusVisible")}
+    if pointer_guard["observedPointerSaveFocus"]:
+        key.evaluate("""() => {
+            const r=document.activeElement.getBoundingClientRect();
+            window.scrollTo({top:window.scrollY+r.top-12,behavior:'instant'});
+        }""")
+        settle_frames(key)
+        count=key.evaluate("window.__firstUseScrollByEvents.length")
+        sender.locator("#send-files").set_input_files({
+            "name":"ui-notice-pointer.txt","mimeType":"text/plain","buffer":b"pointer notice"})
+        key.wait_for_function("""() => !document.getElementById('toast').hidden &&
+            /shared 1 file/.test(document.getElementById('toast-message').textContent)""",timeout=12000)
+        settle_frames(key)
+        pointer_guard["noKeyboardScrollForPointer"]=key.evaluate("window.__firstUseScrollByEvents.length")==count
+        assert pointer_guard["noKeyboardScrollForPointer"],pointer_guard
+    print("FIRST_USE_POINTER_SCROLL_GUARD",json.dumps(pointer_guard),flush=True)
     assert len(home)==len(room)==8 and len(cases)==2
     assert not errors,errors
     results={"runtimePins":PINS,"homeRoomChecks":len(home)+len(room),
              "geometryIssues":[x for x in home+room if x["issues"]],
+             "pendingKeyboardSave":pending_saved,"deletedPendingFocusReleased":True,"pointerGuard":pointer_guard,
              "sameSiteStatus":status,"verifiedSave":saved,"actualNativeRoutes":routes,
              "focusCases":cases,
              "scope":"same-host actual local app entry and RTC; touch emulation and desktop short viewport, not phone/OS picker/physical LAN"}
+    assert not results["geometryIssues"],results["geometryIssues"]
     print("FIRST_USE_UI_OBSERVATION_RESULT",json.dumps(results),flush=True)
     (ART/"observations.json").write_text(json.dumps(results,indent=2,ensure_ascii=False),encoding="utf8")
     kc.close();sc.close();rc.close()

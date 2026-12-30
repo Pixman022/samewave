@@ -542,7 +542,67 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "6f5c98dd213c71a3a79a634e1cd210a5b0415e7a"
+CURRENT_APP_BLOB = "23d6e65f1e9365d43eced69bcad6adfd7f572ae5"
+FORMAL_APP_BLOB = "6f5c98dd213c71a3a79a634e1cd210a5b0415e7a"
+# This UI-only candidate is pinned separately. Restore exact formal 7afec588
+# first, then retain the previous withdrawal-fix compatibility regression.
+UI_CANDIDATE_REVERT = (
+    ("""  "在其他设备打开同一网站地址，输入相同配对码。": "Open the same website on another device and enter the same pairing code.",""", """  "请在其他设备输入相同配对码": "Enter the same pairing code on another device.","""),
+    ("""      ? uiText('在其他设备打开同一网站地址，输入相同配对码。')""", """      ? uiText('请在其他设备输入相同配对码')"""),
+    ("""let toastTimer = null;
+let receiveFocusRevealFrame = null;
+// A room notice temporarily makes the header sticky. Keep keyboard-focused
+// file actions visible without changing the notice, focus, or pointer scroll.
+function queueReceiveFocusReveal() {
+  if ($('room-screen').hidden || $('toast').hidden ||
+      receiveFocusRevealFrame !== null || typeof window.requestAnimationFrame !== 'function') return;
+  receiveFocusRevealFrame = window.requestAnimationFrame(() => {
+    receiveFocusRevealFrame = null;
+    if ($('room-screen').hidden || $('toast').hidden) return;
+    const root = $('incoming-requests'), action = document.activeElement;
+    if (!action || !root.contains(action) || !receiveActionKeys.has(action) ||
+        action.disabled || !action.matches(':focus-visible')) return;
+    const header = $('room-toast-slot').closest('.site-header');
+    if (!header || getComputedStyle(header).position !== 'sticky') return;
+    const cover = header.getBoundingClientRect(), rect = action.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.right <= cover.left || rect.left >= cover.right) return;
+    // On desktop the file list can clip its own contents. Do not move the
+    // document for a region the header isn't actually covering.
+    const rootBox = root.getBoundingClientRect();
+    const listClips = /^(auto|scroll|hidden|clip)$/.test(getComputedStyle(root).overflowY);
+    const top = Math.max(0, rect.top, listClips ? rootBox.top : 0);
+    const bottom = Math.min(window.innerHeight, rect.bottom, listClips ? rootBox.bottom : window.innerHeight);
+    if (bottom <= top || bottom <= cover.top || top >= cover.bottom ||
+        cover.bottom >= window.innerHeight) return;
+    // Use the smallest document scroll that clears the sticky header, with
+    // a small outline gap only when the whole control fits below it.
+    const gap = Math.min(6, Math.max(0, window.innerHeight - cover.bottom - rect.height));
+    const delta = Math.max(-window.scrollY, Math.floor(rect.top - cover.bottom - gap));
+    if (delta < 0) window.scrollBy(0, delta);
+  });
+}
+function showToast(message, tone = 'success', visualOnly = false) {""", """let toastTimer = null;
+function showToast(message, tone = 'success', visualOnly = false) {"""),
+    ("""  $('toast-message').textContent = uiText(lastToastText);
+  toast.hidden = false;
+  queueReceiveFocusReveal();
+  toastTimer = setTimeout(() => {""", """  $('toast-message').textContent = uiText(lastToastText);
+  toast.hidden = false;
+  toastTimer = setTimeout(() => {"""),
+    ("""const receiveActionKeys = new WeakMap();
+$('incoming-requests').addEventListener('focusin', queueReceiveFocusReveal);
+function replaceReceiveRows(root, rows, focused, next) {""", """const receiveActionKeys = new WeakMap();
+function replaceReceiveRows(root, rows, focused, next) {"""),
+    ("""      const button = elem('button', 'secondary small-button', uiText('接收'));
+      button.type = 'button';
+      // replaceReceiveRows keeps the live focused node and replaces onclick
+      // with the current offer/file handler after an unrelated catalog update.
+      button.onclick = () => acceptFile(offer, file);
+      button.disabled = mirrorActionsUnavailable() || !peerTransferReady(state.peers.get(offer.peerId));
+      trackReceiveAction(button, {peerId:offer.peerId,offerId:offer.offerId,fileId:file.id}, 'receive');
+      actions.append(button);""", """      const button = addButton(actions, '接收', () => acceptFile(offer, file));
+      button.disabled = mirrorActionsUnavailable() || !peerTransferReady(state.peers.get(offer.peerId));"""),
+)
 PREVIOUS_APP_BLOB = "ace88b831fafaeaf9cc735babfcb6681d4b0fd23"
 PREVIOUS_APP_RELEASE = "41372c3ed84e49ded1925164d20415f815ae429b"
 PREVIOUS_APP_REVERT = (
@@ -594,6 +654,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, formal in UI_CANDIDATE_REVERT:
+        assert source.count(candidate) == 1, "UI candidate reverse hunk not unique"
+        source = source.replace(candidate, formal)
+    assert app_blob_sha(source) == FORMAL_APP_BLOB, "UI reverse did not restore exact formal baseline"
     for current, previous in PREVIOUS_APP_REVERT:
         assert source.count(current) == 1, "mixed-release fixture reverse hunk not unique"
         source = source.replace(current, previous)
@@ -1221,7 +1285,7 @@ def mixed_ordinary_attempt(a, b):
     assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
     print("MIXED_ORDINARY_RELEASES", json.dumps({
           "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
-          "updatedRelease":"7afec5888fb7e3a3daa03fc917a9f4ec2c386e4e",
+          "updatedRelease":"ui-focus-wait-copy-candidate", "formalAppBlob":FORMAL_APP_BLOB,
           "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
           "scope":"same-host-native-chromium-normal-entry"}), flush=True)
     assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"

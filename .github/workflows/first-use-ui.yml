@@ -1,7 +1,7 @@
 name: First-use UI observation (isolated)
 on:
   push:
-    branches: ["qa/samewave-first-use-ui"]
+    branches: ["qa/samewave-first-use-ui", "qa/samewave-ui-focus-wait-copy"]
 jobs:
   first-use-ui:
     runs-on: ubuntu-latest

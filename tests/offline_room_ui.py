@@ -97,6 +97,55 @@ def assert_receive_review(browser, width, height, label):
     assert summary.evaluate("node => node.parentElement.id") == ('file-tabs' if width <= 860 else 'receive-panel')
     assert summary.get_attribute('role') == 'status'
 
+    # A pending Receive is the same keyboard target across a catalog
+    # snapshot, but must not remain focused once it becomes disabled or
+    # becomes an active receive. Its callback must use the current file object.
+    page.evaluate("""() => {
+        window.reviewPeer('pending-focus-peer','UI fixture');
+        window.reviewOffer('pending-focus-peer','pending-focus-offer',[['pf','pending-focus.bin',19]]);
+        renderPeers();
+    }""")
+    pending_row = incoming.locator('.file-row').filter(has_text='pending-focus.bin')
+    pending_button = pending_row.get_by_role('button', name='接收', exact=True)
+    assert pending_button.is_enabled()
+    pending_button.focus()
+    page.evaluate("""() => {
+        window.pendingFocus=document.activeElement;
+        window.reviewOffer('pending-focus-peer','pending-focus-offer',[['pf','pending-focus.bin',19]]);
+    }""")
+    assert page.evaluate("window.pendingFocus===document.activeElement && window.pendingFocus.isConnected")
+    page.evaluate("state.peers.get('pending-focus-peer').ready=false; renderRoomFiles()")
+    assert pending_button.is_disabled()
+    assert page.evaluate("!window.pendingFocus.isConnected && document.activeElement===document.body")
+    page.keyboard.press('Enter')
+    assert page.evaluate("!window.__messages.some(m => m.packet.fileId==='pf')")
+    page.evaluate("state.peers.get('pending-focus-peer').ready=true; renderRoomFiles()")
+    assert pending_button.is_enabled()
+    assert page.evaluate("document.activeElement===document.body")
+    pending_button.focus()
+    page.evaluate("""() => {
+        window.pendingFocus=document.activeElement;
+        window.previousPendingFile=state.offers.get('pending-focus-peer:pending-focus-offer').files[0];
+        window.reviewOffer('pending-focus-peer','pending-focus-offer',[['pf','pending-focus.bin',19]]);
+    }""")
+    assert page.evaluate("window.pendingFocus===document.activeElement && window.pendingFocus.isConnected")
+    page.keyboard.press('Enter')
+    assert pending_row.get_by_role('button',name='取消',exact=True).is_visible()
+    assert page.evaluate("""() => state.active?.fileId==='pf' &&
+        state.offers.get('pending-focus-peer:pending-focus-offer').files[0].status==='queued' &&
+        window.previousPendingFile.status==='pending' &&
+        window.__messages.filter(m => m.id==='pending-focus-peer' &&
+          m.packet.kind==='request-file' && m.packet.fileId==='pf').length===1 &&
+        !window.pendingFocus.isConnected && document.activeElement===document.body""")
+    page.evaluate("""() => {
+        clearTimeout(state.active.timer);
+        state.active=null; state.jobs=[]; state.queue=[];
+        state.offers.delete('pending-focus-peer:pending-focus-offer');
+        state.peers.delete('pending-focus-peer');
+        window.__messages=window.__messages.filter(m => m.id!=='pending-focus-peer');
+        renderPeers(); renderRoomFiles();
+    }""")
+
     # A canceled row's Retry follows readiness even when the catalog is kept
     # across a transient disconnect and its duplicate replay is ignored.
     page.evaluate("""() => {
@@ -706,7 +755,7 @@ with sync_playwright() as playwright:
             d.state.generation = 'empty-room-test';
             d.renderPeers();
         }""")
-        assert page.locator('#peer-list .empty').inner_text() == '请在其他设备输入相同配对码'
+        assert page.locator('#peer-list .empty').inner_text() == '在其他设备打开同一网站地址，输入相同配对码。'
         assert page.locator('#connection-status').inner_text() == '等待其他设备'
         page.evaluate("window.__demo.state.ws = null; window.__demo.state.generation = ''; window.__demo.renderPeers()")
         assert page.locator('#peer-list .device-group').count() == 0
