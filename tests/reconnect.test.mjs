@@ -7252,3 +7252,135 @@ test('RTC catalog withdrawal: blocked peer gets only previously disclosed withdr
   assert.deepEqual(sent.filter(m=>m.kind==='file-withdraw').map(m=>m.fileId),['a']);
   assert.equal(sent.some(m=>m.fileId==='b'||m.offerId==='undisclosed'),false);
 });
+
+// Controller-only clocked observations of normal receiver tab handoff. The
+// owner snapshot and resumed welcome are real controller paths, not RTC or
+// separate physical devices. Time is advanced without sleeping.
+function receiveDeadlineFixture(t, now, view, {handoffSaved=false}={}) {
+  t.run('window.now='+now+';Date=class extends Date{static now(){return window.now;}}');
+  t.run(`mirroredRoom={code:'5832',transportTabId:'departed-tab',
+    session:{id:'local-id',token:'local-token'},sources:new Map(),
+    savedBlobs:new Map(),savedUrls:new Map(),channel:{postMessage(){},close(){}},
+    view:${JSON.stringify(view)}};`);
+  if (handoffSaved) t.run(`mirroredRoom.savedBlobs.set('sender:offer-a:done',new Blob(['saved']));
+    mirroredRoom.savedUrls.set('sender:offer-a:done','blob:verified');`);
+  t.run('promoteMirroredRoom(mirroredRoom)');
+}
+const receiverDeadlineSnapshot = t => JSON.parse(t.run('JSON.stringify(roomViewSnapshot())'));
+async function resumeHandoffRoom(t) {
+  const socket=t.FakeWebSocket.sockets.at(-1);
+  socket.open();
+  await t.run(`handleServer({type:'welcome',code:'5832',id:'local-id',token:'local-token',
+    generation:'next-gen',name:'Amber Fox',peers:[],created:false})`);
+}
+async function returnOriginalHandoffCatalog(t) {
+  t.run(`window.sent=[];state.peers.set('sender',{id:'sender',name:'Phone',
+    ready:true,reason:'文件直连就绪',channel:{readyState:'open',send(message){window.sent.push(JSON.parse(message))}},
+    pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})`);
+  await t.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-list',offerId:'offer-a',
+    files:[{id:'f1',name:'first.bin',size:5},{id:'f2',name:'second.bin',size:6},
+      {id:'done',name:'saved.bin',size:5},{id:'cancel',name:'cancel.bin',size:7}]}))`);
+}
+const handoffRequestCount = t => t.run('window.sent.filter(x=>x.kind==="request-file").length');
+
+for (const alreadyWaiting of [false,true]) test('ordinary tab takeover preserves bounded receive deadline: '+(alreadyWaiting?'existing wait':'new interruption'),async()=>{
+  const owner=harness(), first=harness(), second=harness();
+  owner.run('window.now=1000;Date=class extends Date{static now(){return window.now;}};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(owner,owner.FakeWebSocket.sockets[0]);
+  owner.run(`state.jobs.push(
+    {peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:5,received:0,chunks:[],status:'等待发送端',url:null,cancelled:false},
+    {peerId:'sender',offerId:'offer-a',fileId:'f2',name:'second.bin',size:6,received:0,chunks:[],status:'排队中',url:null,cancelled:false},
+    {peerId:'sender',offerId:'offer-a',fileId:'done',name:'saved.bin',size:5,received:5,chunks:[],status:'校验通过，点击保存',url:'blob:verified',blob:new Blob(['saved']),cancelled:false},
+    {peerId:'sender',offerId:'offer-a',fileId:'cancel',name:'cancel.bin',size:7,received:0,chunks:[],status:'已取消',url:null,cancelled:true});
+    state.active=state.jobs[0];state.queue.push(state.jobs[1]);`);
+  if (alreadyWaiting) owner.run('suspendReceivesForSignalRecovery()');
+  const deadline=alreadyWaiting?91000:111000;
+  if (alreadyWaiting) assert.equal(owner.state.jobs[0].peerRecoveryUntil,deadline);
+  receiveDeadlineFixture(first,21000,receiverDeadlineSnapshot(owner),{handoffSaved:true});
+  await resumeHandoffRoom(first);
+  for(const job of first.state.jobs.slice(0,2)){
+    assert.equal(job.peerRecoveryUntil,deadline);
+    assert.equal(first.timers.get(job.handoffRetryTimer)?.ms,deadline-21000);
+    assert.equal(job.handoffWait,!alreadyWaiting);
+  }
+  // Another owner takes the actual new snapshot before the source returns.
+  receiveDeadlineFixture(second,31000,receiverDeadlineSnapshot(first),{handoffSaved:true});
+  await resumeHandoffRoom(second);
+  for(const job of second.state.jobs.slice(0,2)){
+    assert.equal(job.recovering,true);assert.equal(job.peerRecoveryUntil,deadline);
+    assert.equal(second.timers.get(job.handoffRetryTimer)?.ms,deadline-31000);
+  }
+  // Even a failed reconnect in the replacement tab cannot refresh the wait.
+  second.run('window.now=41000');
+  second.FakeWebSocket.sockets.at(-1).close();
+  for(const job of second.state.jobs.slice(0,2)){
+    assert.equal(job.peerRecoveryUntil,deadline);
+    assert.equal(second.timers.get(job.handoffRetryTimer)?.ms,deadline-41000);
+    assert.equal(job.handoffWait,false);
+  }
+  fireReconnectTimer(second);await resumeHandoffRoom(second);
+  second.run('window.now='+ (deadline+1));
+  // One timer fires normally; the other is delayed. Both must expire before
+  // a legitimate, matching catalog can issue automatic requests.
+  const timer=second.state.jobs[0].handoffRetryTimer;
+  const callback=second.timers.get(timer).cb;
+  second.timers.delete(timer);callback();
+  assert.equal(second.state.jobs[0].recovering,false);
+  await returnOriginalHandoffCatalog(second);
+  assert.equal(handoffRequestCount(second),0);
+  for(const job of second.state.jobs.slice(0,2)){
+    assert.equal(job.recovering,false);
+    assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+    assert.equal(job.handoffRetryTimer,null);
+  }
+  assert.equal(second.state.jobs[2].url,'blob:verified');
+  assert.equal(await second.state.jobs[2].blob.text(),'saved');
+  assert.equal(second.state.jobs[3].status,'已取消');
+  assert.equal(second.state.jobs[3].recovering,false);
+  second.run('retryJob(state.jobs[0])');
+  assert.equal(handoffRequestCount(second),1);
+  assert.equal(second.state.jobs[0].received,0);
+  assert.equal(second.state.jobs[0].peerRecoveryUntil,null);
+});
+
+for(const [label, priorDeadline, expectExpiry] of [
+  ['older snapshot',undefined,false],['invalid snapshot deadline',null,false],
+  ['already expired',20000,true],['zero deadline',0,true],
+]) test('ordinary handoff deadline '+label,async()=>{
+  const t=harness();
+  const view={code:'5832',name:'Amber Fox',roomEntry:'resumed',ownOffers:[],jobs:[
+    {peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:5,
+      received:0,status:'等待连接恢复后重新接收',active:false,queued:false,
+      recovering:true,peerRecoveryUntil:priorDeadline,cancelled:false,url:null}]};
+  receiveDeadlineFixture(t,21000,view);await resumeHandoffRoom(t);
+  const job=t.state.jobs[0];
+  if(expectExpiry){
+    assert.equal(job.recovering,false);assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+    await returnOriginalHandoffCatalog(t);
+    assert.equal(handoffRequestCount(t),0);
+  }else{
+    assert.equal(job.peerRecoveryUntil,111000);
+    assert.equal(t.timers.get(job.handoffRetryTimer)?.ms,90000);
+    // A timely matching catalog still automatically requests the same file
+    // and retains the existing transient sender-busy handoff retry policy.
+    await returnOriginalHandoffCatalog(t);
+    assert.equal(handoffRequestCount(t),1);
+    assert.equal(job.fromHandoff,true);
+    assert.equal(job.handoffRetryTimer,null);
+    assert.equal(job.peerRecoveryUntil,null);
+  }
+});
+
+test('timely fresh handoff keeps the existing same-source retry and no pending timer',async()=>{
+  const t=harness(),view={code:'5832',name:'Amber Fox',roomEntry:'resumed',ownOffers:[],jobs:[
+    {peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:5,received:1,
+      status:'传输中',active:true,queued:false,cancelled:false,url:null}]};
+  receiveDeadlineFixture(t,21000,view);await resumeHandoffRoom(t);
+  assert.equal(t.state.jobs[0].peerRecoveryUntil,111000);
+  await returnOriginalHandoffCatalog(t);
+  assert.equal(handoffRequestCount(t),1);
+  assert.equal(t.state.jobs[0].fromHandoff,true);
+  assert.equal(t.state.jobs[0].handoffRetryTimer,null);
+  assert.equal(t.state.jobs[0].peerRecoveryUntil,null);
+  assert.equal(t.state.jobs[0].received,0);
+});

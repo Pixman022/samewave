@@ -145,6 +145,12 @@ window.__rtcEvidence=()=>({
 });
 window.__rtcExitView=()=>({follower:!!mirroredRoom,signal:!!state.ws,
   sending:mirroredRoom?.view?.hasOutgoingTransfers===true,jobs:state.jobs.length});
+window.__rtcHandoffWait=name=>{
+  const job=state.jobs.find(j=>j.name===name);
+  return {owner:!mirroredRoom, recovering:job?.recovering===true,
+    remaining:job?.recovering && Number.isFinite(job.peerRecoveryUntil) ?
+      job.peerRecoveryUntil-Date.now() : null, timer:job?.handoffRetryTimer!=null};
+};
 window.__rtcShieldTakeoverEvidence=()=>({
   owner:!mirroredRoom, resumed:state.lastRoomEntry==='resumed',
   unknown:state.shieldPolicyUncertain,
@@ -612,7 +618,17 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "d16e72cde19c958cffccc8d2d4ab014a575cdfad"
+CURRENT_APP_BLOB = "1f87990b876959aaa55fe0ff83a2f20875b9f45b"
+HANDOFF_DEADLINE_BASE_APP_BLOB = "d16e72cde19c958cffccc8d2d4ab014a575cdfad"
+HANDOFF_DEADLINE_REVERT = (
+    ("      recovering: job.recovering === true,\n      peerRecoveryUntil: job.recovering ? job.peerRecoveryUntil ?? null : null,\n      handoffWait: job.recovering && job.handoffWait === true,\n      peerRecoveryCount: job.peerRecoveryCount || 0,\n", "      recovering: job.recovering === true,\n      peerRecoveryCount: job.peerRecoveryCount || 0,\n"),
+    ("  const recoveryLimit = Date.now() + PEER_RECEIVE_RECOVERY_MS;\n  state.jobs = view.jobs.map(job => {\n    // An authorized handle", "  state.jobs = view.jobs.map(job => {\n    // An authorized handle"),
+    ("    const missingSavedFile = !url && Boolean(job.url);\n    // Keep the original wait across owners. Older snapshots and fresh\n    // handoff interruptions get at most one new bounded recovery window.\n    const inheritedWait = job.recovering && Number.isFinite(job.peerRecoveryUntil);\n    return { ...job, blob: blob || null, url, chunks: [], active: false, queued: false,\n      recovering: Boolean(recovering),\n      peerRecoveryUntil: recovering ? Math.min(inheritedWait ? job.peerRecoveryUntil : recoveryLimit, recoveryLimit) : null,\n      handoffWait: Boolean(recovering && (inheritedWait ? job.handoffWait : !job.peerRecoveryCount)),", "    const missingSavedFile = !url && Boolean(job.url);\n    return { ...job, blob: blob || null, url, chunks: [], active: false, queued: false,\n      recovering: Boolean(recovering),"),
+    ("  state.queue = [];\n  state.active = null;\n  state.leaving = false;\n  for (const job of state.jobs) {\n    if (!job.recovering) continue;\n    if (Date.now() >= job.peerRecoveryUntil) expirePeerRecovery(job);\n    else armPeerRecoveryWait(job);\n  }\n  try { sessionStorage.removeItem('lan-room-mirror-code'); }", "  state.queue = [];\n  state.active = null;\n  state.leaving = false;\n  try { sessionStorage.removeItem('lan-room-mirror-code'); }"),
+    ("function expirePeerRecovery(job) {\n  clearTimeout(job.handoffRetryTimer);\n  job.handoffRetryTimer = null;\n  job.recovering = false;\n  job.handoffWait = false;", "function expirePeerRecovery(job) {\n  clearTimeout(job.handoffRetryTimer);\n  job.handoffRetryTimer = null;\n  job.recovering = false;"),
+    ("    job.verification = null;\n    job.handoffWait = false;\n    const retain = canRetainReceivePrefix(job);", "    job.verification = null;\n    const retain = canRetainReceivePrefix(job);"),
+    ("    job.fromHandoff = (job.handoffWait || job.peerRecoveryUntil == null) && !job.peerRecoveryCount;\n    job.handoffWait = false;\n    job.peerRecoveryUntil = null;", "    job.fromHandoff = job.peerRecoveryUntil == null && !job.peerRecoveryCount;\n    job.peerRecoveryUntil = null;"),
+)
 EXIT_CONFIRMATION_BASE_APP_BLOB = "35c69590965d64816c2181eb64472b21fd3b32a9"
 EXIT_CONFIRMATION_REVERT = (
     ('  "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",\n', '  "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",\n  "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",\n'),
@@ -755,6 +771,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, previous in HANDOFF_DEADLINE_REVERT:
+        assert source.count(candidate) == 1, "handoff deadline reverse hunk not unique"
+        source = source.replace(candidate, previous)
+    assert app_blob_sha(source) == HANDOFF_DEADLINE_BASE_APP_BLOB, "handoff reverse did not restore exact exit-confirmation baseline"
     for candidate, previous in EXIT_CONFIRMATION_REVERT:
         assert source.count(candidate) == 1, "exit confirmation reverse hunk not unique"
         source = source.replace(candidate, previous)
@@ -1604,7 +1624,7 @@ def mixed_ordinary_attempt(a, b):
     assert b.evaluate("window.__rtcFixtureAppBlob") == CURRENT_APP_BLOB
     print("MIXED_ORDINARY_RELEASES", json.dumps({
           "oldRelease": PREVIOUS_APP_RELEASE, "oldAppBlob": PREVIOUS_APP_BLOB,
-          "updatedRelease":"exit-confirmation-candidate", "formalAppBlob":FORMAL_APP_BLOB,
+          "updatedRelease":"handoff-deadline-candidate", "formalAppBlob":FORMAL_APP_BLOB,
           "updatedAppBlob":CURRENT_APP_BLOB, "sameSignallingOrigin":True,
           "scope":"same-host-native-chromium-normal-entry"}), flush=True)
     assert withdrawal_queue_attempt(a, b, mixed_release=True) == "passed"
@@ -1989,8 +2009,19 @@ def shield_attempt(browser):
           window.__rtcShieldStorageMisses=()=>misses;
           window.__rtcRestoreShieldStorage=()=>{fail=false;};
         }""")
+        # An ordinary live receiver handoff is also a bounded recovery.
+        # Hold C's real source after a verified prefix, then close the owner;
+        # use the existing follower and room rather than another test member.
+        handoff_name="handoff-deadline.bin"
+        handoff_payload=b"H"*(3*256*1024+17)
+        stage_gated_receive(c,a,handoff_name,handoff_payload)
+        follower.locator("#receive-tab").click()
+        row(follower,handoff_name).locator(".transfer-status").filter(has_text="传输中").wait_for(timeout=5000)
         a.close()
+        c.evaluate("window.__rtcReleaseSource()")
         native_ready(follower)
+        wait=follower.evaluate("name=>window.__rtcHandoffWait(name)",handoff_name)
+        assert wait["owner"] and wait["recovering"] and wait["timer"] and 0<wait["remaining"]<=90000,wait
         follower.locator("#peer-list .device-status").filter(has_text="屏蔽设置待确认").first.wait_for()
         assert follower.locator("#peer-list .device-status").filter(has_text="屏蔽设置待确认").count()==2
         assert follower.evaluate("window.__rtcShieldStorageMisses()")>0
@@ -2019,6 +2050,13 @@ def shield_attempt(browser):
         verify_receive(c,"shield-uncertain-out.bin",uncertain_out)
         follower.locator("#receive-tab").click()
         verify_receive(follower,"shield-uncertain-in.bin",unaffected)
+        # No explicit new Receive; the same verified sender and retained
+        # file handle allow automatic restart within the new owner deadline.
+        verify_ordinary_download(follower,row(follower,handoff_name),handoff_name,handoff_payload)
+        print("ORDINARY_HANDOFF_DEADLINE",json.dumps({
+            "scope":"same-host native Chromium; actual ordinary receiver tab close",
+            "boundedNewOwnerWait":True,"remainingMs":wait["remaining"],
+            "originalSourceAutomaticDownloadByteAndSha256Verified":True}),flush=True)
         assert row(b,"shield-uncertain-out.bin").count()==0
         verify_ordinary_download(follower,row(follower,"shield-saved.bin"),"shield-saved.bin",saved_payload)
         print("SHIELD_TAKEOVER_STORAGE_RTC_RESULT", json.dumps({

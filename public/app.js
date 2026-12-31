@@ -699,6 +699,8 @@ function roomViewSnapshot() {
       status: job.status, url: job.url || null, cancelled: job.cancelled,
       active: state.active === job, queued: state.queue.includes(job),
       recovering: job.recovering === true,
+      peerRecoveryUntil: job.recovering ? job.peerRecoveryUntil ?? null : null,
+      handoffWait: job.recovering && job.handoffWait === true,
       peerRecoveryCount: job.peerRecoveryCount || 0,
       ...(showsReceiveRate(job) ? {transferRate:receiveRateSnapshot(job)} : {}),
       ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
@@ -947,6 +949,7 @@ function promoteMirroredRoom(mirror) {
   });
   state.outbound = new Map([...mirror.sources].filter(([offerId]) =>
     state.ownOffers.some(offer => offer.offerId === offerId)));
+  const recoveryLimit = Date.now() + PEER_RECEIVE_RECOVERY_MS;
   state.jobs = view.jobs.map(job => {
     // An authorized handle is delegated once to the current transport tab.
     // Its open writer is never transferred or restarted by takeover.
@@ -960,8 +963,13 @@ function promoteMirroredRoom(mirror) {
     const recovering = !url && !job.cancelled && (job.active || job.queued ||
       job.recovering || job.status === '传输中' || job.status === '校验中');
     const missingSavedFile = !url && Boolean(job.url);
+    // Keep the original wait across owners. Older snapshots and fresh
+    // handoff interruptions get at most one new bounded recovery window.
+    const inheritedWait = job.recovering && Number.isFinite(job.peerRecoveryUntil);
     return { ...job, blob: blob || null, url, chunks: [], active: false, queued: false,
       recovering: Boolean(recovering),
+      peerRecoveryUntil: recovering ? Math.min(inheritedWait ? job.peerRecoveryUntil : recoveryLimit, recoveryLimit) : null,
+      handoffWait: Boolean(recovering && (inheritedWait ? job.handoffWait : !job.peerRecoveryCount)),
       received: recovering ? 0 : job.received,
       status: recovering ? '等待连接恢复后重新接收' :
         missingSavedFile ? '失败：原下载数据不可用' : job.status };
@@ -969,6 +977,11 @@ function promoteMirroredRoom(mirror) {
   state.queue = [];
   state.active = null;
   state.leaving = false;
+  for (const job of state.jobs) {
+    if (!job.recovering) continue;
+    if (Date.now() >= job.peerRecoveryUntil) expirePeerRecovery(job);
+    else armPeerRecoveryWait(job);
+  }
   try { sessionStorage.removeItem('lan-room-mirror-code'); }
   catch { /* Storage may be blocked. */ }
   updateMirrorControls();
@@ -3578,6 +3591,7 @@ function expirePeerRecovery(job) {
   clearTimeout(job.handoffRetryTimer);
   job.handoffRetryTimer = null;
   job.recovering = false;
+  job.handoffWait = false;
   discardReceivePrefix(job);
   job.received = 0;
   job.status = '失败：连接恢复超时，请手动重试';
@@ -3653,6 +3667,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
     job.verification = null;
+    job.handoffWait = false;
     const retain = canRetainReceivePrefix(job);
     job.resumeAttempt = null;
     if (!retain) discardReceivePrefix(job);
@@ -3760,7 +3775,8 @@ function restartHandoffReceives(offer) {
     // A peer-recovery wait is distinct from a replacement-tab handoff,
     // even when this queued job has not spent an actual attempt yet.
     // Do not inherit generic timeout retries that lack an ordered drain.
-    job.fromHandoff = job.peerRecoveryUntil == null && !job.peerRecoveryCount;
+    job.fromHandoff = (job.handoffWait || job.peerRecoveryUntil == null) && !job.peerRecoveryCount;
+    job.handoffWait = false;
     job.peerRecoveryUntil = null;
     job.handoffRetryCount = 0;
     job.status = '排队中';
