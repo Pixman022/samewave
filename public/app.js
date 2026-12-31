@@ -697,6 +697,7 @@ function roomViewSnapshot() {
       peerId: job.peerId, offerId: job.offerId, fileId: job.fileId,
       name: job.name, size: job.size, received: job.received,
       status: job.status, url: job.url || null, cancelled: job.cancelled,
+      receiveGeneration: job.receiveGeneration,
       active: state.active === job, queued: state.queue.includes(job),
       recovering: job.recovering === true,
       peerRecoveryUntil: job.recovering ? job.peerRecoveryUntil ?? null : null,
@@ -954,7 +955,8 @@ function promoteMirroredRoom(mirror) {
     // An authorized handle is delegated once to the current transport tab.
     // Its open writer is never transferred or restarted by takeover.
     // A takeover never converts a streamed receive into an automatic Blob retry.
-    if (job.streamMode) return { ...job, url:null, chunks:[], active:false, queued:false,
+    const receiveGeneration = job.receiveGeneration || crypto.randomUUID();
+    if (job.streamMode) return { ...job, receiveGeneration, url:null, chunks:[], active:false, queued:false,
       recovering:false, streamSession:null, status:job.streamSaved ? job.status :
         job.cancelled ? '已取消' : '失败：流式接收中断，请检查目标文件并重新选择保存位置' };
     const key = roomJobKey(job);
@@ -966,7 +968,7 @@ function promoteMirroredRoom(mirror) {
     // Keep the original wait across owners. Older snapshots and fresh
     // handoff interruptions get at most one new bounded recovery window.
     const inheritedWait = job.recovering && Number.isFinite(job.peerRecoveryUntil);
-    return { ...job, blob: blob || null, url, chunks: [], active: false, queued: false,
+    return { ...job, receiveGeneration, blob: blob || null, url, chunks: [], active: false, queued: false,
       recovering: Boolean(recovering),
       peerRecoveryUntil: recovering ? Math.min(inheritedWait ? job.peerRecoveryUntil : recoveryLimit, recoveryLimit) : null,
       handoffWait: Boolean(recovering && (inheritedWait ? job.handoffWait : !job.peerRecoveryCount)),
@@ -1086,8 +1088,12 @@ function handleMirroredAction(action, tabId) {
       break;
     case 'cancel': if (job) cancelJob(job); break;
     case 'retry': if (job) retryJob(job); break;
-    case 'release-download': if (job) releaseDownloadCache(job); break;
-    case 'clear-receive-record': if (job) clearReceiveRecord(job); break;
+    case 'release-download':
+      if (matchesReceiveGeneration(job, action.receiveGeneration)) releaseDownloadCache(job);
+      break;
+    case 'clear-receive-record':
+      if (matchesReceiveGeneration(job, action.receiveGeneration)) clearReceiveRecord(job);
+      break;
   }
 }
 async function startOwnerRoomChannel(code) {
@@ -3403,6 +3409,7 @@ function startStreamReceive(offer, file, writable) {
   peer.nextReceiveAttempt = attempt;
   streamWriterSession = s;
   Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,
+    receiveGeneration:crypto.randomUUID(),
     received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null});
   if (!old) state.jobs.push(job);
   file.status = 'queued';
@@ -3803,7 +3810,8 @@ function acceptFile(offer, file) {
   if (file.status !== 'pending') return;
   file.status = 'queued';
   const job = { peerId: offer.peerId, offerId: offer.offerId, fileId: file.id,
-    name: file.name, size: file.size, received: 0, chunks: [], status: '排队中', url: null, cancelled: false };
+    name: file.name, size: file.size, received: 0, chunks: [], status: '排队中', url: null, cancelled: false,
+    receiveGeneration: crypto.randomUUID() };
   state.jobs.push(job);
   state.queue.push(job);
   renderRoomFiles(); startNext();
@@ -4060,12 +4068,18 @@ function forgetReceiveRecord(job, message) {
   broadcastRoomView();
   renderRoomFiles();
 }
+// A receipt key is reused by later explicit receives/retries. Bind deferred
+// local-tab cleanup to the exact receive generation, never to its URL or key alone.
+function matchesReceiveGeneration(job, generation) {
+  return typeof generation === 'string' && generation.length > 0 && job?.receiveGeneration === generation;
+}
 // Never infer that clicking a browser download link successfully saved it.
 function releaseDownloadCache(job) {
   if (!settledReceiveRecord(job) || !job.url) return;
   if (mirroredRoom) {
+    if (!matchesReceiveGeneration(job, job.receiveGeneration)) return;
     sendMirrorAction({ kind: 'release-download', peerId: job.peerId,
-      offerId: job.offerId, fileId: job.fileId });
+      offerId: job.offerId, fileId: job.fileId, receiveGeneration: job.receiveGeneration });
     return;
   }
   forgetReceiveRecord(job, '已释放下载缓存');
@@ -4073,12 +4087,14 @@ function releaseDownloadCache(job) {
 // One panel action for completed downloads and terminal receive records.
 // Capture only the records present when confirmation opens.
 function canClearReceiveCache(job) {
+  if (mirroredRoom && !matchesReceiveGeneration(job, job.receiveGeneration)) return false;
   return (settledReceiveRecord(job) && !!job.url) || canClearReceiveRecord(job);
 }
 async function confirmClearDownloadCaches() {
   const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
   const targets = state.jobs.filter(canClearReceiveCache)
-    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url}));
+    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url,
+      receiveGeneration:job.receiveGeneration}));
   if (!targets.length || mirrorActionsUnavailable()) return;
   const hasCopies = targets.some(({url}) => !!url);
   const warning = [
@@ -4099,7 +4115,8 @@ async function confirmClearDownloadCaches() {
   for (const target of targets) {
     const current = mirror ? state.jobs.find(job => roomJobKey(job) === target.key &&
       job.name === target.job.name && job.size === target.job.size) : target.job;
-    if (!current || current.url !== target.url || current.status !== target.status ||
+    if (!current || current.receiveGeneration !== target.receiveGeneration ||
+        current.url !== target.url || current.status !== target.status ||
         !canClearReceiveCache(current)) continue;
     if (current.url) releaseDownloadCache(current);
     else clearReceiveRecord(current);
@@ -4108,8 +4125,9 @@ async function confirmClearDownloadCaches() {
 function clearReceiveRecord(job) {
   if (!canClearReceiveRecord(job)) return;
   if (mirroredRoom) {
+    if (!matchesReceiveGeneration(job, job.receiveGeneration)) return;
     sendMirrorAction({kind:'clear-receive-record', peerId:job.peerId,
-      offerId:job.offerId,fileId:job.fileId});
+      offerId:job.offerId,fileId:job.fileId,receiveGeneration:job.receiveGeneration});
     return;
   }
   forgetReceiveRecord(job, '已清除接收记录');
@@ -4155,6 +4173,7 @@ function retryJob(job) {
   }
   discardReceivePrefix(job);
   job.received = 0; job.cancelled = false; job.status = '排队中';
+  job.receiveGeneration = crypto.randomUUID();
   job.resumedBytes = 0; job.resumeCount = 0;
   job.fromHandoff = false; // A manual retry is an independent user action.
   receiveRecoveryEvidence.delete(job);

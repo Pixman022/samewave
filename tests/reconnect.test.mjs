@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
@@ -141,7 +141,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     clearInterval: id => intervals.delete(id),
     queueMicrotask,
     fetch: async () => { throw Error('no test network'); },
-    navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
+    navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
     WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance, ...streamProtocol, createStreamReceiver,
@@ -4326,7 +4326,7 @@ test('mirror release delegates to owner; release handoff is authoritative before
     peers:[{id:'p',name:'Phone',ready:true}],ownOffers:[],
     offers:[{peerId:'p',offerId:'o',files:[{id:'f',name:'done.bin',size:5,status:'complete'}]}],
     jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
-      status:'校验通过，点击保存',url:'blob:owner'}],diagnostics:{},feedback:'',feedbackError:false
+      status:'校验通过，点击保存',url:'blob:owner',receiveGeneration:'first-receipt'}],diagnostics:{},feedback:'',feedbackError:false
   })`);
   t.run('releaseDownloadCache(state.jobs[0])');
   assert.equal(t.run('window.messages[0].action.kind'),'release-download');
@@ -4358,7 +4358,7 @@ test('a surviving room tab claims transport ownership and retains staged files a
       ownOffers:[{offerId:'share-1',ownerTabId:'surviving-tab',files:[{id:'file-1',name:'local.bin',size:6}]}],
       jobs:[
         {peerId:'remote',offerId:'offer-2',fileId:'received',name:'saved.bin',size:5,
-         received:5,status:'校验通过，点击保存',url:'blob:owner-saved'},
+         received:5,status:'校验通过，点击保存',url:'blob:owner-saved',receiveGeneration:'same-receipt'},
         {peerId:'remote',offerId:'offer-2',fileId:'interrupted',name:'inflight.bin',size:5,
          received:2,status:'传输中',active:true,url:null},
       ],
@@ -6732,7 +6732,7 @@ test('mirror terminal clear delegates and removes history before immediate takeo
   }; applyMirroredView({
     code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',
     peers:[],ownOffers:[],offers:[],jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
-      status:'校验通过，已保存到设备',streamMode:true,streamSaved:true,url:null}],
+      status:'校验通过，已保存到设备',streamMode:true,streamSaved:true,url:null,receiveGeneration:'stream-receipt'}],
     diagnostics:{},feedback:'',feedbackError:false
   })`);
   t.run('clearReceiveRecord(state.jobs[0])');
@@ -7383,4 +7383,129 @@ test('timely fresh handoff keeps the existing same-source retry and no pending t
   assert.equal(t.state.jobs[0].handoffRetryTimer,null);
   assert.equal(t.state.jobs[0].peerRecoveryUntil,null);
   assert.equal(t.state.jobs[0].received,0);
+});
+
+test('confirmed mirror cleanup cannot erase a later receipt of the same file', async () => {
+  for (const payload of ['hello','']) {
+    const {sender,receiver:owner}=await linkedFilePeers(), mirror=harness();
+    const source=new Blob([payload]), file={id:'f1',name:'file.txt',size:source.size};
+    sender.state.outbound.set('offer-a',new Map([['f1',source]]));
+    sender.state.ownOffers.push({offerId:'offer-a',files:[file]});
+    sender.run('syncSharedOffers(state.peers.get("receiver"))');
+    await flushUntil(()=>owner.state.offers.has('sender:offer-a'));
+    owner.run('window.ownerBroadcasts=[];ownerRoomChannel={code:"5832",channel:{postMessage(m){window.ownerBroadcasts.push(m)}}};');
+    const receive=()=>owner.run('acceptFile(state.offers.get("sender:offer-a"),state.offers.get("sender:offer-a").files[0])');
+    receive();
+    await flushUntil(()=>owner.state.jobs[0]?.status==='校验通过，点击保存');
+    const first=owner.state.jobs[0];
+    assert.equal(await first.blob.text(),payload);
+    const snapshot=JSON.parse(owner.run('JSON.stringify(roomViewSnapshot())'));
+    mirror.run(`window.messages=[]; mirroredRoom={code:'5832',session:{id:'local-id',token:'local-token'},
+      sources:new Map(),savedBlobs:new Map(),savedUrls:new Map([['sender:offer-a:f1','blob:mirror-copy-1']]),
+      channel:{postMessage(m){window.messages.push(m)},close(){}}};
+      applyMirroredView(${JSON.stringify(snapshot)}); confirmAction=async()=>true`);
+    await mirror.run('confirmClearDownloadCaches()');
+    const action=JSON.parse(mirror.run('JSON.stringify(window.messages.find(m=>m.type==="action").action)'));
+    assert.equal(action.kind,'release-download');
+    owner.run('confirmAction=async()=>true');
+    await owner.run('confirmClearDownloadCaches()');
+    assert.equal(first.blob,null);
+    receive();
+    await flushUntil(()=>owner.state.jobs[0]?.status==='校验通过，点击保存');
+    const second=owner.state.jobs[0];
+    assert.notEqual(second,first);
+    assert.equal(await second.blob.text(),payload);
+    const currentUrl=second.url;
+    // A real previously issued, confirmed same-profile action is delivered
+    // after owner cleanup and a new same-file transfer, not a fabricated file.
+    owner.run('handleMirroredAction('+JSON.stringify(action)+',"same-profile-mirror")');
+    assert.equal(second.url,currentUrl,'old confirmation must not clear the replacement cache');
+    assert.equal(await second.blob.text(),payload);
+    assert.equal(owner.state.jobs[0],second);
+    assert.notEqual(first.receiveGeneration,second.receiveGeneration);
+    const legacy={...action};delete legacy.receiveGeneration;
+    for (const stale of [legacy,action,action]) {
+      owner.run('handleMirroredAction('+JSON.stringify(stale)+',"same-profile-mirror")');
+      assert.equal(second.url,currentUrl);
+    }
+    // Current, explicitly confirmed mirror command is still accepted;
+    // duplicate delivery after release is harmless.
+    const newSnapshot=JSON.parse(owner.run('JSON.stringify(roomViewSnapshot())'));
+    mirror.run(`window.messages=[]; mirroredRoom.savedUrls.set('sender:offer-a:f1','blob:mirror-copy-2');
+      applyMirroredView(${JSON.stringify(newSnapshot)})`);
+    await mirror.run('confirmClearDownloadCaches()');
+    const fresh=JSON.parse(mirror.run('JSON.stringify(window.messages.find(m=>m.type==="action").action)'));
+    assert.equal(fresh.receiveGeneration,second.receiveGeneration);
+    owner.run('handleMirroredAction('+JSON.stringify(fresh)+',"same-profile-mirror")');
+    owner.run('handleMirroredAction('+JSON.stringify(fresh)+',"same-profile-mirror")');
+    assert.equal(second.blob,null);assert.equal(owner.state.jobs.length,0);
+    assert.equal(owner.state.offers.get('sender:offer-a').files[0].status,'pending');
+  }
+});
+
+test('clear confirmation captures receive generation even when the same terminal row changes', async () => {
+  const t=harness();
+  const job={peerId:'p',offerId:'o',fileId:'f',name:'f',size:5,received:0,
+    status:'失败：设备暂不可用',url:null,chunks:[],receiveGeneration:'first'};
+  t.state.jobs.push(job);
+  t.run("state.code='5832'; confirmAction=()=>new Promise(resolve=>window.confirmClear=resolve)");
+  const pending=t.run('confirmClearDownloadCaches()');
+  // A subsequent explicit retry has failed with the same displayed status.
+  job.receiveGeneration='second';
+  t.run('window.confirmClear(true)');
+  await pending;
+  assert.equal(t.state.jobs[0],job,'the old dialog cannot clear the later terminal record');
+  t.run("ownerRoomChannel={code:'5832',channel:{postMessage(){}}}");
+  const action={kind:'clear-receive-record',peerId:'p',offerId:'o',fileId:'f'};
+  for (const generation of [undefined,'first','']) {
+    t.run('handleMirroredAction('+JSON.stringify({...action,receiveGeneration:generation})+',"other-tab")');
+    assert.equal(t.state.jobs[0],job);
+  }
+  t.run('handleMirroredAction('+JSON.stringify({...action,receiveGeneration:'second'})+',"other-tab")');
+  assert.equal(t.state.jobs.length,0);
+});
+
+test('legacy mirror without a receive generation must not issue cleanup; promotion assigns a new token', async () => {
+  const t=harness();
+  t.run(`window.messages=[]; mirroredRoom={
+    code:'5832',session:{id:'member',token:'token'},sources:new Map(),
+    savedBlobs:new Map([['p:o:f',new Blob(['hello'])]]),
+    savedUrls:new Map([['p:o:f','blob:local']]),
+    channel:{postMessage(m){window.messages.push(m)},close(){}}
+  }; applyMirroredView({
+    code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',peers:[],ownOffers:[],offers:[],
+    jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
+    status:'校验通过，点击保存',url:'blob:owner'}],diagnostics:{},feedback:'',feedbackError:false
+  }); confirmAction=async()=>true`);
+  await t.run('confirmClearDownloadCaches()');
+  t.run('releaseDownloadCache(state.jobs[0])');
+  assert.equal(t.run('window.messages.length'),0);
+  t.run('promoteMirroredRoom(mirroredRoom)');
+  const job=t.state.jobs[0];
+  assert.equal(await job.blob.text(),'hello');
+  assert.ok(job.receiveGeneration);
+  t.run("ownerRoomChannel={code:'5832',channel:{postMessage(){}}}");
+  t.run("handleMirroredAction({kind:'release-download',peerId:'p',offerId:'o',fileId:'f'},'older-tab')");
+  assert.equal(t.state.jobs[0],job);
+  await t.run('confirmClearDownloadCaches()');
+  assert.equal(t.state.jobs.length,0);
+});
+
+test('explicit retry changes the token of the same terminal record', async () => {
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');
+  peer.ready=true;peer.channel.readyState='open';peer.channel.send=()=>{};
+  const catalog=JSON.stringify({kind:'file-list',offerId:'offer-a',files:[{id:'f1',name:'f.txt',size:5}]});
+  await t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(catalog)+')');
+  t.run('acceptFile(state.offers.get("sender:offer-a"),state.offers.get("sender:offer-a").files[0]);failActive("模拟失败")');
+  const job=t.state.jobs[0], first=job.receiveGeneration;
+  t.run('retryJob(state.jobs[0]);failActive("模拟失败")');
+  assert.equal(t.state.jobs[0],job);
+  assert.ok(first); assert.notEqual(job.receiveGeneration,first);
+  t.run("ownerRoomChannel={code:'5832',channel:{postMessage(){}}}");
+  t.run('handleMirroredAction('+JSON.stringify({kind:'clear-receive-record',peerId:'sender',offerId:'offer-a',fileId:'f1',receiveGeneration:first})+',"mirror")');
+  assert.equal(t.state.jobs[0],job);
 });

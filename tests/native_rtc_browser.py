@@ -145,6 +145,26 @@ window.__rtcEvidence=()=>({
 });
 window.__rtcExitView=()=>({follower:!!mirroredRoom,signal:!!state.ws,
   sending:mirroredRoom?.view?.hasOutgoingTransfers===true,jobs:state.jobs.length});
+// Delay only previously confirmed local-tab cleanup in the isolated native
+// test. Other messages and native file transport are untouched.
+window.__rtcHoldCleanup=()=>{
+  const channel=mirroredRoom.channel, post=channel.postMessage.bind(channel), held=[];
+  channel.postMessage=message=>{
+    if (message.type==='action' && ['release-download','clear-receive-record'].includes(message.action.kind)) held.push(message);
+    else post(message);
+  };
+  window.__rtcHeldCleanup=()=>held.map(message=>message.action);
+  window.__rtcReleaseCleanup=()=>{channel.postMessage=post; held.forEach(message=>post(message));};
+};
+window.__rtcObserveCleanup=()=>{
+  const handle=handleMirroredAction;
+  window.__rtcCleanupCount=0;
+  handleMirroredAction=(action,tabId)=>{
+    handle(action,tabId);
+    if (['release-download','clear-receive-record'].includes(action?.kind)) window.__rtcCleanupCount++;
+  };
+};
+window.__rtcReceiptGeneration=name=>state.jobs.find(job=>job.name===name&&job.url)?.receiveGeneration;
 window.__rtcHandoffWait=name=>{
   const job=state.jobs.find(j=>j.name===name);
   return {owner:!mirroredRoom, recovering:job?.recovering===true,
@@ -618,7 +638,23 @@ window.__rtcBenchRelease=name=>{
 # hunks. Reconstruct the exact pinned blob from this isolated release fixture;
 # verify both Git object hashes BEFORE adding the normal test observers.
 # This avoids fetching an external script during a loopback-only RTC run.
-CURRENT_APP_BLOB = "1f87990b876959aaa55fe0ff83a2f20875b9f45b"
+CURRENT_APP_BLOB = "fc70e2ee86885f13716e71e06a40dfb56bdfad54"
+CACHE_GENERATION_BASE_APP_BLOB = "1f87990b876959aaa55fe0ff83a2f20875b9f45b"
+CACHE_GENERATION_REVERT = (
+    ("      status: job.status, url: job.url || null, cancelled: job.cancelled,\n      receiveGeneration: job.receiveGeneration,\n", "      status: job.status, url: job.url || null, cancelled: job.cancelled,\n"),
+    ("    const receiveGeneration = job.receiveGeneration || crypto.randomUUID();\n    if (job.streamMode) return { ...job, receiveGeneration, url:null, chunks:[], active:false, queued:false,\n", "    if (job.streamMode) return { ...job, url:null, chunks:[], active:false, queued:false,\n"),
+    ("    return { ...job, receiveGeneration, blob: blob || null, url, chunks: [], active: false, queued: false,\n", "    return { ...job, blob: blob || null, url, chunks: [], active: false, queued: false,\n"),
+    ("    case 'release-download':\n      if (matchesReceiveGeneration(job, action.receiveGeneration)) releaseDownloadCache(job);\n      break;\n    case 'clear-receive-record':\n      if (matchesReceiveGeneration(job, action.receiveGeneration)) clearReceiveRecord(job);\n      break;\n", "    case 'release-download': if (job) releaseDownloadCache(job); break;\n    case 'clear-receive-record': if (job) clearReceiveRecord(job); break;\n"),
+    ("  Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,\n    receiveGeneration:crypto.randomUUID(),\n", "  Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,\n"),
+    ("    name: file.name, size: file.size, received: 0, chunks: [], status: '排队中', url: null, cancelled: false,\n    receiveGeneration: crypto.randomUUID() };\n", "    name: file.name, size: file.size, received: 0, chunks: [], status: '排队中', url: null, cancelled: false };\n"),
+    ("// A receipt key is reused by later explicit receives/retries. Bind deferred\n// local-tab cleanup to the exact receive generation, never to its URL or key alone.\nfunction matchesReceiveGeneration(job, generation) {\n  return typeof generation === 'string' && generation.length > 0 && job?.receiveGeneration === generation;\n}\n// Never infer that clicking a browser download link successfully saved it.\nfunction releaseDownloadCache(job) {", "// Never infer that clicking a browser download link successfully saved it.\nfunction releaseDownloadCache(job) {"),
+    ("    if (!matchesReceiveGeneration(job, job.receiveGeneration)) return;\n    sendMirrorAction({ kind: 'release-download', peerId: job.peerId,\n      offerId: job.offerId, fileId: job.fileId, receiveGeneration: job.receiveGeneration });", "    sendMirrorAction({ kind: 'release-download', peerId: job.peerId,\n      offerId: job.offerId, fileId: job.fileId });"),
+    ("function canClearReceiveCache(job) {\n  if (mirroredRoom && !matchesReceiveGeneration(job, job.receiveGeneration)) return false;\n  return (settledReceiveRecord(job) && !!job.url) || canClearReceiveRecord(job);", "function canClearReceiveCache(job) {\n  return (settledReceiveRecord(job) && !!job.url) || canClearReceiveRecord(job);"),
+    ("    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url,\n      receiveGeneration:job.receiveGeneration}));", "    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url}));"),
+    ("    if (!current || current.receiveGeneration !== target.receiveGeneration ||\n        current.url !== target.url || current.status !== target.status ||\n", "    if (!current || current.url !== target.url || current.status !== target.status ||\n"),
+    ("    if (!matchesReceiveGeneration(job, job.receiveGeneration)) return;\n    sendMirrorAction({kind:'clear-receive-record', peerId:job.peerId,\n      offerId:job.offerId,fileId:job.fileId,receiveGeneration:job.receiveGeneration});", "    sendMirrorAction({kind:'clear-receive-record', peerId:job.peerId,\n      offerId:job.offerId,fileId:job.fileId});"),
+    ("  job.received = 0; job.cancelled = false; job.status = '排队中';\n  job.receiveGeneration = crypto.randomUUID();\n  job.resumedBytes", "  job.received = 0; job.cancelled = false; job.status = '排队中';\n  job.resumedBytes"),
+)
 HANDOFF_DEADLINE_BASE_APP_BLOB = "d16e72cde19c958cffccc8d2d4ab014a575cdfad"
 HANDOFF_DEADLINE_REVERT = (
     ("      recovering: job.recovering === true,\n      peerRecoveryUntil: job.recovering ? job.peerRecoveryUntil ?? null : null,\n      handoffWait: job.recovering && job.handoffWait === true,\n      peerRecoveryCount: job.peerRecoveryCount || 0,\n", "      recovering: job.recovering === true,\n      peerRecoveryCount: job.peerRecoveryCount || 0,\n"),
@@ -771,6 +807,10 @@ def app_blob_sha(source):
 
 def previous_release_source(source):
     assert app_blob_sha(source) == CURRENT_APP_BLOB, "mixed-release fixture requires exact current runtime"
+    for candidate, previous in CACHE_GENERATION_REVERT:
+        assert source.count(candidate) == 1, "cache generation reverse hunk not unique"
+        source = source.replace(candidate, previous)
+    assert app_blob_sha(source) == CACHE_GENERATION_BASE_APP_BLOB, "cache generation reverse did not restore exact handoff baseline"
     for candidate, previous in HANDOFF_DEADLINE_REVERT:
         assert source.count(candidate) == 1, "handoff deadline reverse hunk not unique"
         source = source.replace(candidate, previous)
@@ -1572,6 +1612,53 @@ def source_confirmation_attempt(a, b):
         "originalReceiveRecordsRetained":True,"verifiedPriorReceiptRetained":True,
         "localizedRelatedRowNotice":True,"explicitFreshReceivesFromZero":2,
         "downloadsByteAndSha256Verified":3}),flush=True)
+    # Hold a real, confirmed mirror cleanup across an explicit owner clear
+    # and an ordinary re-receive of the same still-shared file. Native RTC,
+    # SHA verification, download and confirmation buttons remain genuine.
+    cache_name, cache_payload = fixtures[1]
+    cache_follower = open_follower(b)
+    cache_row = b.locator("#incoming-requests .file-row").filter(has_text=cache_name).filter(
+        has=b.locator("a.download-link"))
+    cache_row.locator("a.download-link").wait_for(timeout=10000)
+    old_generation = b.evaluate("name=>window.__rtcReceiptGeneration(name)",cache_name)
+    assert old_generation
+    cache_follower.wait_for_function(
+        "name=>window.__rtcReceiptGeneration(name)",arg=cache_name,timeout=5000)
+    def clear_cache(page, accept):
+        page.locator("#clear-download-cache").click()
+        page.locator("#action-confirmation").wait_for(state="visible",timeout=5000)
+        page.locator("#action-confirm-accept" if accept else "#action-confirm-cancel").click()
+    cache_follower.evaluate("window.__rtcHoldCleanup()")
+    clear_cache(cache_follower, True)
+    cache_follower.wait_for_function("window.__rtcHeldCleanup().length>0",timeout=5000)
+    held = cache_follower.evaluate("window.__rtcHeldCleanup()")
+    assert any(action.get("receiveGeneration")==old_generation for action in held), held
+    clear_cache(b, True)
+    b.locator("#incoming-requests a.download-link").first.wait_for(state="hidden",timeout=10000)
+    new_row = b.locator("#incoming-requests .file-row").filter(has_text=cache_name)
+    new_row.get_by_role("button",name="接收",exact=True).click(timeout=8000)
+    verify_ordinary_download(b,new_row,cache_name,cache_payload)
+    new_generation=b.evaluate("name=>window.__rtcReceiptGeneration(name)",cache_name)
+    assert new_generation and new_generation!=old_generation
+    cache_follower.wait_for_function(
+        "([name,g])=>window.__rtcReceiptGeneration(name)===g",arg=[cache_name,new_generation],timeout=10000)
+    b.evaluate("window.__rtcObserveCleanup()")
+    cache_follower.evaluate("window.__rtcReleaseCleanup()")
+    b.wait_for_function("count=>window.__rtcCleanupCount===count",arg=len(held),timeout=5000)
+    verify_ordinary_download(b,new_row,cache_name,cache_payload)
+    mirror_row=cache_follower.locator("#incoming-requests .file-row").filter(has_text=cache_name)
+    verify_ordinary_download(cache_follower,mirror_row,cache_name,cache_payload)
+    clear_cache(cache_follower,False)
+    assert mirror_row.locator("a.download-link").is_visible()
+    clear_cache(cache_follower,True)
+    b.wait_for_function("name=>!window.__rtcReceiptGeneration(name)",arg=cache_name,timeout=5000)
+    mirror_row.locator("a.download-link").wait_for(state="hidden",timeout=5000)
+    cache_follower.close()
+    print("ORDINARY_CACHE_GENERATION",json.dumps({
+        "scope":"same-host native Chromium normal entry; controlled local BroadcastChannel action delay",
+        "oldConfirmedCommandsDelivered":len(held),"newReceiveGenerationDistinct":True,
+        "newReceiptRetained":True,"downloadsByteAndSha256Verified":3,
+        "mirrorCancelPreservedReceipt":True,"currentMirrorConfirmationClearedReceipt":True}),flush=True)
     # A newly verified empty file is still only a browser-local copy.
     empty_name = "exit-empty.bin"
     a.locator("#send-files").set_input_files([
